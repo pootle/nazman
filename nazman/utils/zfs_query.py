@@ -20,6 +20,33 @@ async def dataset_exists(dataset_name: str) -> bool:
     return rc == 0 and dataset_name in stdout.split()
 
 
+async def dataset_mountpoint(dataset_name: str) -> Optional[str]:
+    """The dataset's live mountpoint, or ``None`` when it has none.
+
+    Custom mountpoints (``zfs set mountpoint=/fast``) are common, so callers
+    must never assume ``/<dataset>``. ``none``/``legacy`` have no managed path.
+    """
+    stdout, _, rc = await run_zfs(
+        "get", "-H", "-o", "value", "mountpoint", dataset_name,
+        check=False, op="read",
+    )
+    if rc != 0:
+        return None
+    value = stdout.strip()
+    if not value or value in ("-", "none", "legacy"):
+        return None
+    return value
+
+
+async def dataset_mounted(dataset_name: str) -> bool:
+    """Whether ZFS currently reports the dataset as mounted."""
+    stdout, _, rc = await run_zfs(
+        "get", "-H", "-o", "value", "mounted", dataset_name,
+        check=False, op="read",
+    )
+    return rc == 0 and stdout.strip() == "yes"
+
+
 async def all_filesystem_names() -> List[str]:
     """Full names of every filesystem dataset on the host, excluding pool roots."""
     stdout, _, rc = await run_zpool("list", "-H", "-o", "name", check=False, op="read")

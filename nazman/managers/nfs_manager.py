@@ -10,6 +10,39 @@ from ..utils.validation import validate_ip_cidr
 from ..utils import provisioning, zfs_query
 
 
+def _parse_exportfs_output(stdout: str) -> List[Dict[str, str]]:
+    """Parse ``exportfs -v`` output into ``{path, client, options}`` records.
+
+    ``exportfs -v`` wraps an entry whose path is longer than 14 characters: the
+    path is printed on its own line and the client specification is indented on
+    the next line (nfs-utils ``dump()``). Rejoin those continuation lines before
+    splitting the path from the client, otherwise long dataset paths are
+    silently dropped.
+    """
+    records: List[str] = []
+    for raw in stdout.splitlines():
+        if not raw.strip():
+            continue
+        if raw[:1] in (" ", "\t") and records:
+            records[-1] = f"{records[-1]} {raw.strip()}"
+        else:
+            records.append(raw.strip())
+
+    exports: List[Dict[str, str]] = []
+    for record in records:
+        parts = record.split(None, 1)
+        if len(parts) < 2:
+            continue
+        path, client_spec = parts[0], parts[1].strip()
+        client = client_spec
+        options = ""
+        if "(" in client_spec:
+            client, _, rest = client_spec.partition("(")
+            options = rest.rstrip(")")
+        exports.append({"path": path, "client": client, "options": options})
+    return exports
+
+
 class NfsManager:
     """Manages ZFS-native NFS sharing via the ``sharenfs`` property.
 
@@ -173,12 +206,7 @@ class NfsManager:
             stdout, _, rc = await run_command(["exportfs", "-v"], timeout=30, check=False)
             if rc != 0:
                 return set()
-            paths = set()
-            for line in stdout.splitlines():
-                line = line.strip()
-                if line:
-                    paths.add(line.split()[0])
-            return paths
+            return {e["path"] for e in _parse_exportfs_output(stdout)}
         except Exception:
             return set()
 
@@ -212,26 +240,7 @@ class NfsManager:
             if returncode != 0:
                 raise NfsError(f"Failed to list exports: {stderr}")
 
-            exports = []
-            for line in stdout.strip().split('\n'):
-                if not line:
-                    continue
-                parts = line.strip().split()
-                if len(parts) >= 2:
-                    path = parts[0]
-                    client_spec = parts[1]
-                    options = ""
-                    if '(' in client_spec and ')' in client_spec:
-                        client_ip = client_spec.split('(')[0]
-                        options = client_spec.split('(')[1].rstrip(')')
-                    else:
-                        client_ip = client_spec
-                    exports.append({
-                        "path": path,
-                        "client": client_ip,
-                        "options": options,
-                    })
-            return exports
+            return _parse_exportfs_output(stdout)
         except Exception as e:
             if isinstance(e, NfsError):
                 raise
@@ -242,19 +251,20 @@ class NfsManager:
     def _build_sharenfs_value(self, client_spec: str, options: Dict[str, bool]) -> str:
         """Build a ZFS sharenfs option string for the common-anon squash model.
 
-        Standard options (rw/sync/async/no_subtree_check) plus a universal
-        ``all_squash`` to the shared anon uid/gid, with mount access restricted
-        to ``client_spec``. ``access=`` is used instead of ``rw=`` so the export
-        is limited to the named clients; a bare ``rw=@net`` would otherwise add
-        an implicit wildcard entry for every other host.
+        Standard options (sync/async/no_subtree_check) plus a universal
+        ``all_squash`` to the shared anon uid/gid. Linux ZFS has no ``access=``
+        option; clients are restricted with ``rw=<hostspec>``. ``rw``/``ro`` are
+        stripped from the caller's options so no bare ``rw`` token is emitted
+        (a bare ``rw`` would export to every host).
         """
         tokens = [k for k, v in (options or {}).items() if v]
         # all_squash is implied by the shared-anon model; force it and pin ids.
-        toks = [t for t in tokens if t not in ("all_squash", "root_squash", "no_root_squash")]
+        toks = [t for t in tokens if t not in
+                ("all_squash", "root_squash", "no_root_squash", "rw", "ro")]
         parts = ",".join(toks)
         parts = f"{parts},{'all_squash'},anonuid={self.ANON_UID},anongid={self.ANON_GID}" if parts \
             else f"all_squash,anonuid={self.ANON_UID},anongid={self.ANON_GID}"
-        return f"access={client_spec},rw,{parts}"
+        return f"rw={client_spec},{parts}"
 
     async def _export_status(self, dataset_name: str, sharenfs_value: str) -> Dict[str, Any]:
         """Live status of a dataset's share: enabled (in kernel) or paused."""

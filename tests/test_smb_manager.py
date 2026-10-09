@@ -107,6 +107,12 @@ async def test_set_share_end_to_end(tmp_path):
     def fake_run_zfs(*args, **kwargs):
         if args and args[0] == "list":
             return ("pool/data\n", "", 0)
+        if args and args[0] == "get":
+            prop = args[4]
+            if prop == "mountpoint":
+                return ("/pool/data\n", "", 0)
+            if prop == "mounted":
+                return ("yes\n", "", 0)
         return ("", "", 0)
 
     async def fake_cmd(cmd, timeout=None, check=None, **kw):

@@ -33,6 +33,8 @@ disappear.
 | **NFS export shows **Paused**** | Resume it with the play icon on the row. |
 | **Client can't mount NFS share** | Confirm the **Client Specification** covers the client (host or CIDR) and the client's firewall allows NFSv4. The `/` root export does not imply children — tick **No Hide (NFSv4)** to export a dataset that has child datasets. |
 | **SMB file permissions look odd** | Expected: all access maps to the shared `nfsanon` user (UID/GID 65533) for NFS/SMB consistency. There is no per-user permission model. |
+| **"Failed to prepare dataset directory" when saving a share** | The dataset has no live mountpoint (unmounted, or `mountpoint=none`/`legacy`). NAZMan mounts a managed dataset automatically; if it still fails, check the Command Log for the `zfs mount` error (pool imported? encryption key loaded?) and that the dataset's mountpoint property is a real path. |
+| **"'sharenfs' cannot be set to invalid options" when saving an NFS share** | ZFS only accepts a fixed set of `sharenfs` tokens; clients must be restricted with `rw=<host>`, not `access=`. Update NAZMan (this builds `rw=<client spec>`) and try again. |
 
 ## App / login issues
 

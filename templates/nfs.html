@@ -22,7 +22,7 @@
         <div class="card-header">
             <h2><i class="fas fa-share-alt"></i> NFS Shares</h2>
             <div>
-                <button class="btn btn-secondary" id="nfs-refresh-btn" onclick="loadNfsShares()">
+                <button class="btn btn-secondary" id="nfs-refresh-btn" onclick="refreshNfs()">
                     <i class="fas fa-sync-alt"></i> Refresh
                 </button>
                 <button class="btn btn-primary" id="nfs-create-btn" onclick="showCreateExportModal()">
@@ -132,6 +132,13 @@ async function loadNfsPage() {
         loadActiveExports(),
         loadDatasets(),
         checkNfsPresence()
+    ]);
+}
+
+async function refreshNfs() {
+    await Promise.all([
+        loadNfsShares(),
+        loadActiveExports()
     ]);
 }
 
@@ -350,7 +357,7 @@ async function handleCreateExport(e) {
             showAlert('Share created', 'success');
         }
         hideCreateExportModal();
-        await loadNfsShares();
+        await refreshNfs();
     } catch (error) {
         showAlert('Failed to save share: ' + error.message, 'error');
     }
@@ -365,7 +372,7 @@ async function toggleShare(datasetName, enable) {
         } else {
             await api.updateNfsExport(datasetName, { enabled: false });
         }
-        await loadNfsShares();
+        await refreshNfs();
         showAlert(enable ? 'Share resumed' : 'Share paused', 'success');
     } catch (error) {
         showAlert('Failed to update share: ' + error.message, 'error');
@@ -380,7 +387,7 @@ async function deleteExport(datasetName) {
 
     try {
         await api.deleteNfsExport(datasetName);
-        await loadNfsShares();
+        await refreshNfs();
         showAlert('Share removed', 'success');
     } catch (error) {
         showAlert('Failed to remove share: ' + error.message, 'error');
