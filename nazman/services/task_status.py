@@ -40,6 +40,18 @@ class TaskStatusService:
             return []
         out = []
         for s in sessions:
+            if s.get("status") == "waiting":
+                prompt = s.get("prompt") or {}
+                out.append({
+                    "kind": "backup",
+                    "id": s.get("id"),
+                    "label": (s.get("group_name") or "Backup") + " — needs you",
+                    "detail": prompt.get("message"),
+                    "progress_pct": None,
+                    "started_at": s.get("started_at"),
+                    "link": "/backup",
+                })
+                continue
             if s.get("status") != "running":
                 continue
             out.append({

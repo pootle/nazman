@@ -552,6 +552,15 @@ body {
 .backup-set.set-active { border-left-color: #27ae60; }
 .backup-set .sched-head { flex-wrap: wrap; }
 .badge-active { background-color: #27ae60; color: white; }
+.backup-prompt {
+    border: 1px solid #e0b04a;
+    border-left: 3px solid #f39c12;
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin: 8px 0;
+    background: #fff8ec;
+}
+.backup-prompt p { margin: 4px 0 0; }
 .set-usage { margin: 4px 0 8px; }
 .usage-bar {
     height: 6px;

@@ -1,3 +1,4 @@
+import asyncio
 import gzip
 import hashlib
 import json
@@ -122,6 +123,27 @@ def _stream_fakes(pipe_assert=None):
             return _fake_write(stages, stdout_path)
         return fake_run_zfs, fake_pipeline
     return make(pipe_assert)
+
+
+async def _wait_waiting(db_session, session_id, task, timeout_s=5.0):
+    """Drive ``task`` until the session pauses on a user prompt.
+
+    Sessions that hit an unusable set no longer fail outright: they park on an
+    asyncio event while the worker waits for :meth:`respond_to_prompt`.  Tests
+    answer prompts the same way the API does.
+    """
+    import time as _time
+    deadline = _time.monotonic() + timeout_s
+    row = db_session.get(BackupSession, session_id)
+    while row.status != "waiting":
+        if task.done():
+            pytest.fail(f"session finished without asking: {row.status} {row.error}")
+        if _time.monotonic() > deadline:
+            task.cancel()
+            pytest.fail("session never reached the waiting state")
+        await asyncio.sleep(0.01)
+        row = db_session.get(BackupSession, session_id)
+    return row
 
 
 @pytest.mark.asyncio
@@ -593,6 +615,11 @@ async def test_group_advances_to_next_disk_when_full(db_session, tmp_path, monke
 
 @pytest.mark.asyncio
 async def test_group_blocks_when_no_disk_has_room(db_session, tmp_path, monkeypatch):
+    """A set with no room pauses the session to ask; deferring ends it blocked.
+
+    With a single set there is nowhere to skip to, so the prompt only offers
+    retry or defer.
+    """
     group, sets, disks = _mk_group(db_session, tmp_path, disk_count=1)
     monkeypatch.setattr(Path, "is_mount", lambda self: True)
 
@@ -614,7 +641,13 @@ async def test_group_blocks_when_no_disk_has_room(db_session, tmp_path, monkeypa
          patch.object(ZfsBackupManager, "estimate_needed", new=AsyncMock(return_value=1 << 20)), \
          patch.object(BackupGroupService, "_notify", new=AsyncMock()) as notify:
         session = await backup_groups.start_session(db_session, group.id, "full")
-        result = await backup_groups.run_session(db_session, session.id)
+        task = asyncio.create_task(backup_groups.run_session(db_session, session.id))
+        row = await _wait_waiting(db_session, session.id, task)
+        assert row.phase == "awaiting_space"
+        view = (await backup_groups.list_sessions(db_session, group_id=group.id))[0]
+        assert view["prompt"]["options"] == ["retry", "defer"]
+        await backup_groups.respond_to_prompt(db_session, session.id, "defer")
+        result = await task
 
     assert result["status"] == "needs_disk"
     session_row = db_session.get(BackupSession, session.id)
@@ -622,6 +655,9 @@ async def test_group_blocks_when_no_disk_has_room(db_session, tmp_path, monkeypa
     assert db_session.get(BackupGroup, group.id).needs_disk is True
     keys = [c.args[0] for c in notify.call_args_list]
     assert f"backup:group:{group.id}:needs_disk" in keys
+    # Nothing rotated: the next run asks about the same set again.
+    assert db_session.get(BackupGroup, group.id).active_set_id == sets[0].id
+    assert db_session.get(BackupSet, sets[0].id).last_used_at is None
 
 
 @pytest.mark.asyncio
@@ -662,6 +698,8 @@ async def test_set_active_disk_blocks_during_running_session(db_session, tmp_pat
 
 @pytest.mark.asyncio
 async def test_group_needs_disk_when_set_has_no_media(db_session, tmp_path, monkeypatch):
+    """A set with no disks at all also asks the user; deferring leaves the
+    group blocked with a clear error."""
     group = BackupGroup(name="Empty")
     db_session.add(group)
     db_session.flush()
@@ -674,7 +712,13 @@ async def test_group_needs_disk_when_set_has_no_media(db_session, tmp_path, monk
 
     with patch.object(BackupGroupService, "_notify", new=AsyncMock()) as notify:
         session = await backup_groups.start_session(db_session, group.id, "full")
-        result = await backup_groups.run_session(db_session, session.id)
+        task = asyncio.create_task(backup_groups.run_session(db_session, session.id))
+        row = await _wait_waiting(db_session, session.id, task)
+        assert row.phase == "awaiting_disk"
+        # Nowhere to skip to with a single set, so skip is not offered.
+        assert row.status == "waiting"
+        await backup_groups.respond_to_prompt(db_session, session.id, "defer")
+        result = await task
 
     assert result["status"] == "needs_disk"
     assert "No usable disk" in db_session.get(BackupSession, session.id).error
@@ -1419,7 +1463,12 @@ async def test_recover_orphaned_backups_fails_stale_running_rows(db_session, tmp
     wait_session = BackupSession(
         group_id=group.id, backup_set_id=sets[0].id, backup_disk_id=disks[0].id,
         trigger="full", status="needs_disk", phase=None)
-    db_session.add_all([ok_session, wait_session])
+    # A session paused on a user prompt died with the process too.
+    asked_session = BackupSession(
+        group_id=group.id, backup_set_id=sets[0].id, backup_disk_id=disks[0].id,
+        trigger="full", status="waiting", phase="awaiting_disk",
+        error="No usable disk in backup set set 1.")
+    db_session.add_all([ok_session, wait_session, asked_session])
     db_session.commit()
 
     with patch.object(ZfsBackupManager, "_discard_snapshot", new=AsyncMock()) as discard:
@@ -1437,6 +1486,10 @@ async def test_recover_orphaned_backups_fails_stale_running_rows(db_session, tmp
     discard.assert_awaited_once_with("tank/media@backup-orphan")
     assert db_session.get(BackupSession, ok_session.id).status == "success"
     assert db_session.get(BackupSession, wait_session.id).status == "needs_disk"
+    asked = db_session.get(BackupSession, asked_session.id)
+    assert asked.status == "failed"
+    assert asked.phase is None
+    assert "restart" in asked.error
 
 
 @pytest.mark.asyncio
@@ -1658,9 +1711,9 @@ async def test_mount_backup_disk_mounts_present_unmounted_device(db_session, tmp
 
 
 @pytest.mark.asyncio
-async def test_group_session_offline_disk_blocks_the_group(db_session, tmp_path):
-    """A disk that will not mount blocks the group and says so, rather than
-    marking datasets failed and rotating on."""
+async def test_group_session_offline_disk_waits_for_user(db_session, tmp_path):
+    """A disk that will not mount pauses the session with a question, instead
+    of failing outright or quietly writing somewhere else."""
     group, sets, disks = _mk_group(db_session, tmp_path, disk_count=1)
     group.needs_disk = False
     db_session.commit()
@@ -1675,16 +1728,173 @@ async def test_group_session_offline_disk_blocks_the_group(db_session, tmp_path)
          patch.object(ZfsBackupManager, "_wake_backup_disk", new=AsyncMock(return_value=False)), \
          patch.object(BackupGroupService, "_notify", new=AsyncMock()) as notify:
         session = await backup_groups.start_session(db_session, group.id, "full")
-        result = await backup_groups.run_session(db_session, session.id)
+        task = asyncio.create_task(backup_groups.run_session(db_session, session.id))
+        row = await _wait_waiting(db_session, session.id, task)
+        assert row.phase == "awaiting_disk"
+        assert "No usable disk in backup set" in row.error
+        # The group is flagged while the question is open, and nothing was
+        # attempted or rotated.
+        assert db_session.get(BackupGroup, group.id).needs_disk is True
+        assert db_session.get(BackupSet, sets[0].id).last_used_at is None
+        await backup_groups.respond_to_prompt(db_session, session.id, "defer")
+        result = await task
 
     assert result["status"] == "needs_disk"
-    assert "No usable disk" in db_session.get(BackupSession, session.id).error
-    assert db_session.get(BackupGroup, group.id).needs_disk is True
+    assert "left for later" in db_session.get(BackupSession, session.id).error
     keys = [c.args[0] for c in notify.call_args_list]
     assert f"backup:group:{group.id}:needs_disk" in keys
+    assert f"backup:group:{group.id}:prompt" in keys
     # Nothing was rotated, and no dataset was burned trying.
     assert db_session.get(BackupSet, sets[0].id).last_used_at is None
     assert db_session.query(BackupRun).filter(BackupRun.status == "success").count() == 0
+
+
+@pytest.mark.asyncio
+async def test_group_session_prompt_retry_writes_after_disk_connected(
+    db_session, tmp_path, monkeypatch,
+):
+    """Answering retry re-checks the set and carries on where it stopped."""
+    group, sets, disks = _mk_group(db_session, tmp_path, disk_count=1)
+    monkeypatch.setattr(Path, "is_mount", lambda self: True)
+    fake_zfs, fake_pipe = _stream_fakes()
+
+    mount_calls = {"n": 0}
+
+    async def fake_mount(db, disk_id):
+        mount_calls["n"] += 1
+        if mount_calls["n"] == 1:
+            raise BackupError("Backup disk is not connected")
+        return {}
+
+    with patch("nazman.managers.zfs_backup_manager.run_zfs", side_effect=fake_zfs), \
+            patch("nazman.utils.zfs_query.run_zfs", side_effect=fake_zfs), \
+         patch("nazman.managers.zfs_backup_manager.run_pipeline", side_effect=fake_pipe), \
+         patch("nazman.managers.zfs_backup_manager.run_command", new=AsyncMock()), \
+         patch("os.path.exists", return_value=True), \
+         patch.object(ZfsBackupManager, "mount_backup_disk", new=AsyncMock(side_effect=fake_mount)), \
+         patch.object(ZfsBackupManager, "_fs_uuid", new=AsyncMock(return_value="AAA")), \
+         patch.object(ZfsBackupManager, "_dataset_exists", new=AsyncMock(return_value=True)), \
+         patch.object(ZfsBackupManager, "_record_manifest", new=AsyncMock()), \
+         patch.object(BackupGroupService, "_notify", new=AsyncMock()):
+        session = await backup_groups.start_session(db_session, group.id, "full")
+        task = asyncio.create_task(backup_groups.run_session(db_session, session.id))
+        await _wait_waiting(db_session, session.id, task)
+        # The user connects the disk, then answers retry.
+        await backup_groups.respond_to_prompt(db_session, session.id, "retry")
+        result = await task
+
+    assert result["status"] == "success"
+    run = db_session.query(BackupRun).filter_by(status="success").first()
+    assert run is not None and run.backup_disk_id == disks[0].id
+    # The written set rotated the ring (wrapping back onto itself).
+    assert db_session.get(BackupGroup, group.id).active_set_id == sets[0].id
+
+
+@pytest.mark.asyncio
+async def test_group_session_prompt_skip_moves_to_next_set(
+    db_session, tmp_path, monkeypatch,
+):
+    """Skipping an unusable set moves the session to the next set in the ring;
+    the skipped set keeps its turn later and is never marked used."""
+    group, sets, disks = _mk_group(db_session, tmp_path, disk_count=2, positions=2)
+    monkeypatch.setattr(Path, "is_mount", lambda self: True)
+    fake_zfs, fake_pipe = _stream_fakes()
+
+    async def fake_mount(db, disk_id):
+        if disk_id == disks[0].id:
+            raise BackupError("Backup disk is not connected")
+        return {}
+
+    with patch("nazman.managers.zfs_backup_manager.run_zfs", side_effect=fake_zfs), \
+            patch("nazman.utils.zfs_query.run_zfs", side_effect=fake_zfs), \
+         patch("nazman.managers.zfs_backup_manager.run_pipeline", side_effect=fake_pipe), \
+         patch("nazman.managers.zfs_backup_manager.run_command", new=AsyncMock()), \
+         patch("os.path.exists", return_value=True), \
+         patch.object(ZfsBackupManager, "mount_backup_disk", new=AsyncMock(side_effect=fake_mount)), \
+         patch.object(ZfsBackupManager, "_fs_uuid", new=AsyncMock(return_value="AAA")), \
+         patch.object(ZfsBackupManager, "_dataset_exists", new=AsyncMock(return_value=True)), \
+         patch.object(ZfsBackupManager, "_record_manifest", new=AsyncMock()), \
+         patch.object(BackupGroupService, "_notify", new=AsyncMock()):
+        session = await backup_groups.start_session(db_session, group.id, "full")
+        task = asyncio.create_task(backup_groups.run_session(db_session, session.id))
+        await _wait_waiting(db_session, session.id, task)
+        await backup_groups.respond_to_prompt(db_session, session.id, "skip")
+        result = await task
+
+    assert result["status"] == "success"
+    session_row = db_session.get(BackupSession, session.id)
+    assert "Skipped set set 1: no usable disk" in (session_row.notes or "")
+    runs = db_session.query(BackupRun).filter_by(status="success").all()
+    assert {r.backup_set_id for r in runs} == {sets[1].id}
+    # Rotation went past the set actually written (set 2), so set 1 is next.
+    assert db_session.get(BackupGroup, group.id).active_set_id == sets[0].id
+    assert db_session.get(BackupSet, sets[0].id).last_used_at is None
+    assert db_session.get(BackupSet, sets[1].id).last_used_at is not None
+
+
+@pytest.mark.asyncio
+async def test_group_session_space_skip_before_any_write(
+    db_session, tmp_path, monkeypatch,
+):
+    """A full set is only skippable before anything has been written to it."""
+    group, sets, disks = _mk_group(db_session, tmp_path, disk_count=2, positions=2)
+    monkeypatch.setattr(Path, "is_mount", lambda self: True)
+    fake_zfs, fake_pipe = _stream_fakes()
+
+    def fake_statvfs(p):
+        if str(disks[0].mount_point) in str(p):
+            return type("S", (), {"f_frsize": 1, "f_bavail": 0})()
+        return type("S", (), {"f_frsize": 1, "f_bavail": 1 << 30})()
+
+    with patch("nazman.managers.zfs_backup_manager.run_zfs", side_effect=fake_zfs), \
+            patch("nazman.utils.zfs_query.run_zfs", side_effect=fake_zfs), \
+         patch("nazman.managers.zfs_backup_manager.run_pipeline", side_effect=fake_pipe), \
+         patch("nazman.managers.zfs_backup_manager.run_command", new=AsyncMock()), \
+         patch("nazman.managers.zfs_backup_manager.os.statvfs", side_effect=fake_statvfs), \
+         patch("os.path.exists", return_value=True), \
+         patch.object(ZfsBackupManager, "mount_backup_disk", new=AsyncMock()), \
+         patch.object(ZfsBackupManager, "_fs_uuid", new=AsyncMock(return_value="AAA")), \
+         patch.object(ZfsBackupManager, "_dataset_exists", new=AsyncMock(return_value=True)), \
+         patch.object(ZfsBackupManager, "_record_manifest", new=AsyncMock()), \
+         patch.object(BackupGroupService, "_notify", new=AsyncMock()):
+        session = await backup_groups.start_session(db_session, group.id, "full")
+        task = asyncio.create_task(backup_groups.run_session(db_session, session.id))
+        row = await _wait_waiting(db_session, session.id, task)
+        assert row.phase == "awaiting_space"
+        assert "no disk with room" in row.error
+        await backup_groups.respond_to_prompt(db_session, session.id, "skip")
+        result = await task
+
+    assert result["status"] == "success"
+    session_row = db_session.get(BackupSession, session.id)
+    assert "full before anything was written" in (session_row.notes or "")
+    runs = db_session.query(BackupRun).filter_by(status="success").all()
+    assert {r.backup_set_id for r in runs} == {sets[1].id}
+    assert db_session.get(BackupSet, sets[0].id).last_used_at is None
+
+
+@pytest.mark.asyncio
+async def test_group_session_refuses_second_trigger_while_waiting(db_session, tmp_path):
+    """A waiting session holds the group: starting another one is refused."""
+    group, sets, disks = _mk_group(db_session, tmp_path, disk_count=1)
+
+    async def fake_run_zfs(*args, **kwargs):
+        if args and args[0] == "list":
+            return ("tank/media", "", 0)
+        return ("", "", 0)
+
+    with patch("nazman.managers.zfs_backup_manager.run_zfs", side_effect=fake_run_zfs), \
+            patch("nazman.utils.zfs_query.run_zfs", side_effect=fake_run_zfs), \
+         patch.object(ZfsBackupManager, "_wake_backup_disk", new=AsyncMock(return_value=False)), \
+         patch.object(BackupGroupService, "_notify", new=AsyncMock()):
+        session = await backup_groups.start_session(db_session, group.id, "full")
+        task = asyncio.create_task(backup_groups.run_session(db_session, session.id))
+        await _wait_waiting(db_session, session.id, task)
+        with pytest.raises(ValidationError) as exc:
+            await backup_groups.start_session(db_session, group.id, "full")
+        assert "waiting for your response" in str(exc.value)
+        await backup_groups.respond_to_prompt(db_session, session.id, "defer")
+        await task
 
 
 @pytest.mark.asyncio
@@ -2355,6 +2565,50 @@ async def test_group_copies_are_capped_at_set_count(db_session, tmp_path, monkey
 
 
 @pytest.mark.asyncio
+async def test_group_copies_skips_unusable_target_with_note(db_session, tmp_path, monkeypatch):
+    """With copies > 1 an unwritable target is skipped with a note, never
+    prompting; the session still writes the other copies."""
+    group, sets, disks = _mk_group(db_session, tmp_path, disk_count=3, positions=3)
+    group.copies = 2
+    db_session.commit()
+    monkeypatch.setattr(Path, "is_mount", lambda self: True)
+    fake_zfs, fake_pipe = _stream_fakes()
+
+    async def fake_mount(db, disk_id):
+        if disk_id == disks[0].id:
+            raise BackupError("Backup disk is not connected")
+        return {}
+
+    with patch("nazman.managers.zfs_backup_manager.run_zfs", side_effect=fake_zfs), \
+            patch("nazman.utils.zfs_query.run_zfs", side_effect=fake_zfs), \
+         patch("nazman.managers.zfs_backup_manager.run_pipeline", side_effect=fake_pipe), \
+         patch("nazman.managers.zfs_backup_manager.run_command", new=AsyncMock()), \
+         patch("os.path.exists", return_value=True), \
+         patch.object(ZfsBackupManager, "mount_backup_disk", new=AsyncMock(side_effect=fake_mount)), \
+         patch.object(ZfsBackupManager, "_fs_uuid", new=AsyncMock(return_value="AAA")), \
+         patch.object(ZfsBackupManager, "_dataset_exists", new=AsyncMock(return_value=True)), \
+         patch.object(ZfsBackupManager, "_record_manifest", new=AsyncMock()), \
+         patch.object(BackupGroupService, "_notify", new=AsyncMock()) as notify:
+        session = await backup_groups.start_session(db_session, group.id, "full")
+        result = await backup_groups.run_session(db_session, session.id)
+
+    # Set 1 was skipped (no prompt, no hang); set 2 was written.
+    assert result["status"] == "partial"
+    runs = db_session.query(BackupRun).filter_by(status="success").all()
+    assert {r.backup_set_id for r in runs} == {sets[1].id}
+    session_row = db_session.get(BackupSession, session.id)
+    assert "Set set 1 skipped: no usable disk" in (session_row.notes or "")
+    # The skipped set is not marked used, and the ring rotated past the set
+    # actually written, so set 1 gets the next chance.
+    assert db_session.get(BackupSet, sets[0].id).last_used_at is None
+    assert db_session.get(BackupGroup, group.id).active_set_id == sets[2].id
+    # A copies session never pauses to ask.
+    assert session_row.status != "waiting"
+    keys = [c.args[0] for c in notify.call_args_list]
+    assert f"backup:group:{group.id}:prompt" not in keys
+
+
+@pytest.mark.asyncio
 async def test_group_recycles_full_disk_when_enabled(db_session, tmp_path, monkeypatch):
     group, sets, disks = _mk_group(db_session, tmp_path, disk_count=1)
     group.recycle_full_disks = True
@@ -2421,7 +2675,8 @@ async def test_group_recycles_full_disk_when_enabled(db_session, tmp_path, monke
 async def test_group_will_not_recycle_a_disk_written_this_session(
     db_session, tmp_path, monkeypatch,
 ):
-    """Recycling must not destroy data written moments ago by the same session."""
+    """Recycling must not destroy data written moments ago by the same session;
+    with no other disk the session asks, and aborting keeps what was written."""
     group, sets, disks = _mk_group(
         db_session, tmp_path, disk_count=1, datasets=("tank/media", "tank/docs"),
     )
@@ -2465,16 +2720,26 @@ async def test_group_will_not_recycle_a_disk_written_this_session(
          patch.object(ZfsBackupManager, "backup_dataset", new=spy), \
          patch.object(BackupGroupService, "_notify", new=AsyncMock()):
         session = await backup_groups.start_session(db_session, group.id, "full")
-        result = await backup_groups.run_session(db_session, session.id)
+        task = asyncio.create_task(backup_groups.run_session(db_session, session.id))
+        row = await _wait_waiting(db_session, session.id, task)
+        # tank/media already landed, so skipping is off the table: only
+        # retry (supply media) or abort.
+        assert row.phase == "awaiting_space"
+        await backup_groups.respond_to_prompt(db_session, session.id, "abort")
+        result = await task
 
-    assert result["status"] == "needs_disk"
+    assert result["status"] == "partial"
     assert recycled == []
     session_row = db_session.get(BackupSession, session.id)
+    assert "did not fit" in session_row.error
     assert not (session_row.notes or "").startswith("Disk '")
     # The dataset that did fit is not thrown away by a mid-session wipe.
     wrote = db_session.query(BackupRun).filter_by(dataset_name="tank/media").first()
     assert wrote is not None and wrote.status == "success"
     assert wrote.backup_disk_id == disks[0].id
+    # Aborting does not rotate: the next run comes back to this set.
+    assert db_session.get(BackupGroup, group.id).active_set_id == sets[0].id
+    assert db_session.get(BackupGroup, group.id).needs_disk is True
 
 
 @pytest.mark.asyncio

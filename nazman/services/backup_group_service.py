@@ -3,8 +3,13 @@
 A backup group owns a fixed list of datasets and a cycle of backup sets; each
 set is a chain of one or more disks used in order.  A trigger (cron or the
 Full/Incremental buttons) writes every dataset in the group to the group's
-active set, then moves the group to the next set so the following trigger
-starts there.
+active set, then rotates the group to the next set so the following trigger
+starts there.  A session never spans sets: when its set cannot be written
+(no disk mounts, or no disk has room) the session pauses and asks the user to
+retry after adding media, skip to the next set (only before anything has been
+written), or leave the problem for later — it never spills into another set.
+With ``copies`` > 1 one session deliberately targets several sets; one that
+cannot be written is skipped with a note instead of blocking the others.
 
 This is a service because it spans several managers: it asks
 ``ZfsBackupManager`` to mount and write datasets, ``BackupManager`` to capture
@@ -36,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 # Statuses a session can end in.
 SESSION_RUNNING = "running"
+SESSION_WAITING = "waiting"  # paused mid-session, asking the user a question
 SESSION_SUCCESS = "success"
 SESSION_PARTIAL = "partial"
 SESSION_FAILED = "failed"
@@ -52,6 +58,10 @@ class BackupGroupService:
         self.alerter = alerter
         self._group_locks: Dict[int, asyncio.Lock] = {}
         self._session_tasks: set = set()
+        # session_id -> {event, response, options} while a session is waiting
+        # for the user.  In-memory by design: a restart fails waiting sessions
+        # (see recover_orphaned_backups), so nothing survives to go stale.
+        self._prompts: Dict[int, Dict[str, Any]] = {}
 
     # ── Lookups ─────────────────────────────────────────────────────────
     def get_group(self, db: Session, group_id: int) -> BackupGroup:
@@ -187,8 +197,10 @@ class BackupGroupService:
         pointer it owns would be pulled out from under a running write.
         """
         group = self.get_group(db, group_id)
-        if await self.is_session_running(db, group_id):
-            raise ValidationError("A backup is running for this group; wait for it to finish")
+        if await self.is_session_busy(db, group_id):
+            raise ValidationError(
+                "A backup is running or waiting for your response; resolve it before deleting"
+            )
         for bset in self.group_sets(db, group_id):
             db.query(BackupDisk).filter(BackupDisk.backup_set_id == bset.id).update(
                 {BackupDisk.backup_set_id: None}, synchronize_session=False,
@@ -278,8 +290,10 @@ class BackupGroupService:
         """
         bset = self.get_set(db, set_id)
         group_id = bset.group_id
-        if await self.is_session_running(db, group_id):
-            raise ValidationError("A backup is running for this group; wait for it to finish")
+        if await self.is_session_busy(db, group_id):
+            raise ValidationError(
+                "A backup is running or waiting for your response; resolve it before deleting"
+            )
         group = self.get_group(db, group_id)
         db.query(BackupRun).filter(BackupRun.backup_set_id == set_id).delete()
         db.query(BackupDisk).filter(BackupDisk.backup_set_id == set_id).update(
@@ -538,11 +552,10 @@ class BackupGroupService:
             "is_active": bset.id == bset.group.active_set_id if bset.group else False,
         }
 
-    @staticmethod
-    def _session_view(session: Optional[BackupSession]) -> Optional[Dict[str, Any]]:
+    def _session_view(self, session: Optional[BackupSession]) -> Optional[Dict[str, Any]]:
         if session is None:
             return None
-        return {
+        view = {
             "id": session.id,
             "status": session.status,
             "phase": session.phase,
@@ -554,6 +567,10 @@ class BackupGroupService:
             "bytes_written": session.bytes_written,
             "error": session.error,
         }
+        prompt = self._prompt_view(session)
+        if prompt is not None:
+            view["prompt"] = prompt
+        return view
 
     # ── Session history ─────────────────────────────────────────────────
     async def list_sessions(self, db: Session, group_id: Optional[int] = None, limit: int = 100) -> List[Dict[str, Any]]:
@@ -690,6 +707,22 @@ class BackupGroupService:
             .first()
         ) is not None
 
+    async def is_session_waiting(self, db: Session, group_id: int) -> bool:
+        """True while a session of this group is paused, asking the user a question."""
+        return (
+            db.query(BackupSession)
+            .filter(BackupSession.group_id == group_id, BackupSession.status == SESSION_WAITING)
+            .first()
+        ) is not None
+
+    async def is_session_busy(self, db: Session, group_id: int) -> bool:
+        """True when a trigger or destructive change would collide with a session.
+
+        Disk-level actions (attach/detach/advance) deliberately stay allowed
+        while a session waits: supplying media is how the user answers it.
+        """
+        return await self.is_session_running(db, group_id) or await self.is_session_waiting(db, group_id)
+
     def _lock(self, group_id: int) -> asyncio.Lock:
         lock = self._group_locks.get(group_id)
         if lock is None:
@@ -720,7 +753,7 @@ class BackupGroupService:
             db.commit()
 
         stale_sessions = db.query(BackupSession).filter(
-            BackupSession.status == SESSION_RUNNING).all()
+            BackupSession.status.in_([SESSION_RUNNING, SESSION_WAITING])).all()
         if stale_sessions:
             logger.warning("recovering %d orphaned backup session(s)", len(stale_sessions))
             for session in stale_sessions:
@@ -796,6 +829,11 @@ class BackupGroupService:
             raise ValidationError("This backup group has no backup sets")
         if await self.is_session_running(db, group_id):
             raise ValidationError("A backup is already running for this group")
+        if await self.is_session_waiting(db, group_id):
+            raise ValidationError(
+                "A backup for this group is waiting for your response; "
+                "answer it on the Backup page first"
+            )
 
         session = BackupSession(
             group_id=group.id, trigger=backup_type,
@@ -834,6 +872,17 @@ class BackupGroupService:
             raise ValidationError("backup_type must be 'full' or 'incremental'")
 
     async def _execute_session(self, db: Session, session: BackupSession) -> Dict[str, Any]:
+        """Execute a session: write every dataset to one set, then rotate.
+
+        A session never spans sets.  When its set cannot be written the user is
+        asked (see ``_write_one_set``): retry after supplying media, skip to the
+        next set (only before anything has been written), or leave it for
+        later.  With ``copies`` > 1 the same pass targets several sets by
+        design; a copy that cannot be written is skipped with a note.  On
+        success the group rotates to the set after the last one written, so
+        every set gets its turn and each stays exactly one backup behind the
+        most recent one.
+        """
         group = self.get_group(db, session.group_id)
         datasets = self.group_datasets(db, group.id)
         sets = self.group_sets(db, group.id)
@@ -843,24 +892,38 @@ class BackupGroupService:
             )
 
         bset = self._active_set(group, sets)
-        target_sets = self._target_sets(group, sets, bset)
         session.backup_set_id = bset.id
         session.phase = "resolving"
         db.commit()
 
+        copies = max(1, min(group.copies or 1, len(sets)))
+        targets = self._target_sets(group, sets, bset) if copies > 1 else None
+        allow_prompt = copies == 1
+
         notes: List[str] = []
-        if len(target_sets) > 1:
+        if targets:
             notes.append(
                 "Backup written to each of these sets: "
-                + ", ".join(self._set_name(s) for s in target_sets)
+                + ", ".join(self._set_name(s) for s in targets)
             )
 
         done = skipped = failed = 0
         total_bytes = 0
         last_rec: Optional[BackupDisk] = None
         last_recs: List[BackupDisk] = []
-        for cur in target_sets:
-            out = await self._write_one_set(db, session, group, cur, datasets, notes)
+        attempted: List[BackupSet] = []  # sets the session actually wrote to
+        set_skips = 0
+        blocked_error: Optional[str] = None
+
+        cur = bset
+        visited: List[int] = [cur.id]
+        index = 0
+        while True:
+            out = await self._write_one_set(
+                db, session, group, cur, datasets, notes,
+                allow_prompt=allow_prompt,
+                can_skip=allow_prompt and len(visited) < len(sets),
+            )
             done += out["done"]
             skipped += out["skipped"]
             failed += out["failed"]
@@ -868,32 +931,83 @@ class BackupGroupService:
             if out["last_rec"] is not None:
                 last_rec = out["last_rec"]
                 last_recs.append(last_rec)
-            if out["stopped"]:
-                group.needs_disk = True
-                db.commit()
-                await self._notify_no_disk(group, cur, dataset=out.get("dataset"))
-                return await self._finish(
-                    db, session, SESSION_NEEDS_DISK,
-                    error=out["error"], notes=notes,
-                    done=done, skipped=skipped, failed=failed,
-                    bytes_written=total_bytes, stopped=True,
-                )
+
+            if out["outcome"] == "blocked":
+                blocked_error = out.get("error")
+                break
+
+            if out["outcome"] == "written":
+                attempted.append(cur)
+
+            if out["outcome"] == "skipped_set":
+                # A user skip is deliberate (recorded in the notes); only an
+                # involuntary skip in copies mode degrades the session.
+                if targets is not None:
+                    set_skips += 1
+
+            # Advance to the next target: the next copy, or (after a user
+            # skip) the next set in the ring, never revisiting a set.
+            if targets:
+                index += 1
+                if index >= len(targets):
+                    break
+                cur = targets[index]
+            else:
+                nxt = self._next_in_ring(sets, cur)
+                if out["outcome"] == "written" or nxt is None or nxt.id in visited:
+                    break
+                cur = nxt
+            visited.append(cur.id)
+            session.backup_set_id = cur.id
+            session.backup_disk_id = None
+            db.commit()
+
+        if blocked_error is not None:
+            # The user deferred or aborted: nothing rotates, the group stays on
+            # this set and the next trigger asks about it again.
+            group.needs_disk = True
+            db.commit()
+            await self._notify_blocked(group, cur, blocked_error)
+            status = SESSION_PARTIAL if done else SESSION_NEEDS_DISK
+            return await self._finish(
+                db, session, status, error=blocked_error, notes=notes,
+                done=done, skipped=skipped, failed=failed,
+                bytes_written=total_bytes, stopped=True,
+            )
+
+        if not attempted and not done:
+            # Every target was skipped: nothing was written anywhere.
+            group.needs_disk = True
+            db.commit()
+            await self._notify_blocked(
+                group, cur,
+                blocked_error or f"No usable backup set for group '{group.name}'",
+            )
+            return await self._finish(
+                db, session, SESSION_NEEDS_DISK,
+                error=blocked_error or "No usable backup set; every set was skipped",
+                notes=notes, done=done, skipped=skipped, failed=failed,
+                bytes_written=total_bytes, stopped=True,
+            )
 
         if failed and (done or skipped):
             status = SESSION_PARTIAL
         elif failed:
             status = SESSION_FAILED
+        elif set_skips:
+            status = SESSION_PARTIAL
         else:
             status = SESSION_SUCCESS
 
-        # A successful session rotates the group by the number of sets written
-        # so the next trigger starts after them, wrapping at the end of the cycle.
+        # A session that wrote (or at least attempted) a set rotates the group
+        # to the set after the last one written, wrapping at the end of the
+        # cycle.  Sets the user skipped keep their turn in the ring.
         rotated_to = None
-        if status in (SESSION_SUCCESS, SESSION_PARTIAL):
+        if status in (SESSION_SUCCESS, SESSION_PARTIAL) and attempted:
             now = datetime.now(timezone.utc)
-            for cur in target_sets:
-                cur.last_used_at = now
-            rotated_to = self._rotate(group, sets, bset, steps=len(target_sets))
+            for s in attempted:
+                s.last_used_at = now
+            rotated_to = self._rotate(group, sets, attempted[-1], steps=1)
             group.needs_disk = False
             group.last_session_at = now
             db.commit()
@@ -904,37 +1018,90 @@ class BackupGroupService:
             db, session, status, notes=notes, done=done, skipped=skipped,
             failed=failed, bytes_written=total_bytes,
         )
-        await self._notify_finished(group, bset, last_rec, result, rotated_to)
+        await self._notify_finished(
+            group, attempted[-1] if attempted else bset, last_rec, result, rotated_to,
+        )
         return result
+
+    @staticmethod
+    def _set_outcome(
+        written: bool = False, skipped_set: bool = False, blocked: bool = False,
+        done: int = 0, skipped: int = 0, failed: int = 0, total_bytes: int = 0,
+        last_rec: Optional[BackupDisk] = None, error: Optional[str] = None,
+        dataset: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Normalised ``_write_one_set`` result for the session executor."""
+        return {
+            "done": done, "skipped": skipped, "failed": failed,
+            "total_bytes": total_bytes, "last_rec": last_rec,
+            "outcome": "blocked" if blocked else ("skipped_set" if skipped_set else "written"),
+            "error": error, "dataset": dataset,
+        }
 
     async def _write_one_set(
         self, db: Session, session: BackupSession, group: BackupGroup,
         bset: BackupSet, datasets: List[str], notes: List[str],
+        allow_prompt: bool = True, can_skip: bool = False,
     ) -> Dict[str, Any]:
-        """Write every dataset of the group to one set's active disk.
+        """Write every dataset of the group to one set's disks.
 
-        Returns per-set counters and ``stopped``/``error`` when this set had to
-        block the whole session (its disk unusable, or no disk with room for a
-        dataset and recycling not possible).
+        Returns per-set counters plus an ``outcome`` for the session executor:
+
+        - ``written``: the pass completed (individual datasets may still have
+          failed or been skipped).
+        - ``skipped_set``: this set could not be written and the session moves
+          on — the user chose skip (only possible before anything was written
+          to the set), or this is a ``copies`` target with prompting disabled.
+        - ``blocked``: the session stops here — the user chose to leave the
+          problem for later or to abort.  Nothing rotates.
+
+        A set is always written as a unit: once the first dataset of the
+        session has landed on it, the only options are supplying media
+        (retry) or stopping.  A session never continues into another set.
         """
         # The first write to a set starts its chain, so it is always a full of
         # every dataset in the group plus the configuration bundle.
         first_visit = bset.last_used_at is None
         trigger = "full" if first_visit else session.trigger
+        set_name = self._set_name(bset)
+
         rec = await self._active_disk(db, bset)
-        if rec is None:
-            return {
-                "done": 0, "skipped": 0, "failed": 0, "total_bytes": 0,
-                "stopped": True, "dataset": None, "last_rec": None,
-                "error": (
-                    f"No usable disk in backup set {self._set_name(bset)}. "
-                    "Add a disk to the set, advance to another set, or plug one in."
-                ),
-            }
+        while rec is None:
+            if not allow_prompt:
+                notes.append(f"Set {set_name} skipped: no usable disk")
+                return self._set_outcome(skipped_set=True)
+            if can_skip:
+                action = await self._prompt_user(
+                    db, session, "disk",
+                    f"No usable disk in backup set {set_name}. Connect or add a "
+                    "disk to the set and retry, skip to the next set, or leave "
+                    "it for later.",
+                    options=("retry", "skip", "defer"),
+                )
+            else:
+                action = await self._prompt_user(
+                    db, session, "disk",
+                    f"No usable disk in backup set {set_name}. Connect or add a "
+                    "disk to the set and retry, or leave it for later.",
+                    options=("retry", "defer"),
+                )
+            if action == "retry":
+                rec = await self._active_disk(db, bset)
+                continue
+            if action == "skip":
+                notes.append(f"Skipped set {set_name}: no usable disk")
+                return self._set_outcome(
+                    skipped_set=True,
+                    error=f"No usable disk in backup set {set_name}",
+                )
+            return self._set_outcome(
+                blocked=True,
+                error=f"No usable disk in backup set {set_name} (left for later)",
+            )
 
         if first_visit and session.trigger == "incremental":
             notes.append(
-                f"{self._set_name(bset)}: not used before, so the first backup of "
+                f"{set_name}: not used before, so the first backup of "
                 "every dataset is a full"
             )
 
@@ -962,45 +1129,90 @@ class BackupGroupService:
             status = result.get("status")
 
             if status == "needs_space":
-                moved = await self._advance_for_space(db, bset, rec, dataset, result)
-                recycled = False
-                if moved is None and group.recycle_full_disks \
-                        and not self._disk_written_this_session(db, session, rec):
-                    recycled_result = await self._recycle_for_space(
-                        db, rec, run, notes,
-                    )
-                    if recycled_result is not None:
-                        moved = rec
-                        result = recycled_result
+                # No disk in this set can take the dataset.  Keep resolving
+                # within the set (next disk, recycle); if that is exhausted,
+                # ask the user — but never continue into another set.
+                while True:
+                    moved = await self._advance_for_space(db, bset, rec, dataset, result)
+                    if moved is not None:
+                        rec, last_rec = moved, moved
+                        session.backup_disk_id = rec.id
+                        notes.append(
+                            f"Advanced to disk '{rec.label or rec.fs_uuid}' for {dataset}: "
+                            "the previous disk was full"
+                        )
+                        # Same run, same snapshot: only the target disk changes.
+                        run.backup_disk_id = rec.id
+                        run.status = "running"
+                        run.error = None
+                        run.phase = "pending"
+                        db.commit()
+                        result = await self.zfs_backup.backup_dataset(db, rec, run)
                         status = result.get("status")
-                        recycled = True
-                if moved is None:
-                    return {
-                        "done": done, "skipped": skipped, "failed": failed + 1,
-                        "total_bytes": total_bytes, "stopped": True, "dataset": dataset,
-                        "last_rec": last_rec,
-                        "error": (
-                            f"Backup set {self._set_name(bset)} has no disk with room for "
-                            f"{dataset}. Add a disk to the set or move the group to another set."
-                        ),
-                    }
-                if not recycled:
-                    rec, last_rec = moved, moved
-                    session.backup_disk_id = rec.id
-                    notes.append(
-                        f"Advanced to disk '{rec.label or rec.fs_uuid}' for {dataset}: "
-                        "the previous disk was full"
+                        if status != "needs_space":
+                            break
+                        continue
+                    if group.recycle_full_disks \
+                            and not self._disk_written_this_session(db, session, rec):
+                        recycled_result = await self._recycle_for_space(
+                            db, rec, run, notes,
+                        )
+                        if recycled_result is not None:
+                            result = recycled_result
+                            status = result.get("status")
+                            last_rec = rec
+                            break
+                    if not allow_prompt:
+                        notes.append(
+                            f"Set {set_name} skipped: no disk with room for {dataset}"
+                        )
+                        return self._set_outcome(
+                            skipped_set=True, done=done, skipped=skipped,
+                            failed=failed, total_bytes=total_bytes, last_rec=last_rec,
+                        )
+                    # Before anything is written the session can still move on
+                    # (skip if the ring allows, or defer); after the first write
+                    # it is retry or abort only — a session never spans sets.
+                    if done == 0:
+                        options = ("retry", "skip", "defer") if can_skip \
+                            else ("retry", "defer")
+                    else:
+                        options = ("retry", "abort")
+                    action = await self._prompt_user(
+                        db, session, "space",
+                        f"Backup set {set_name} has no disk with room for {dataset}. "
+                        "Attach another disk to the set (or free space), then retry.",
+                        options=options,
                     )
-                    # Same run, same snapshot: only the target disk changes.
-                    run.backup_disk_id = rec.id
-                    run.status = "running"
-                    run.error = None
-                    run.phase = "pending"
-                    db.commit()
-                    result = await self.zfs_backup.backup_dataset(db, rec, run)
-                    status = result.get("status")
-                else:
-                    last_rec = rec
+                    if action == "retry":
+                        continue
+                    if action == "skip":
+                        notes.append(
+                            f"Skipped set {set_name}: full before anything was written"
+                        )
+                        return self._set_outcome(
+                            skipped_set=True, done=done, skipped=skipped,
+                            failed=failed, total_bytes=total_bytes, last_rec=last_rec,
+                            error=f"Backup set {set_name} is full",
+                        )
+                    if action == "defer":
+                        return self._set_outcome(
+                            blocked=True, done=done, skipped=skipped, failed=failed,
+                            total_bytes=total_bytes, last_rec=last_rec,
+                            error=(
+                                f"Backup set {set_name} has no disk with room for "
+                                f"{dataset} (left for later)"
+                            ),
+                            dataset=dataset,
+                        )
+                    return self._set_outcome(
+                        blocked=True, done=done, skipped=skipped, failed=failed,
+                        total_bytes=total_bytes, last_rec=last_rec,
+                        error=(
+                            f"Backup aborted: {dataset} did not fit in backup set {set_name}"
+                        ),
+                        dataset=dataset,
+                    )
 
             if status == "success":
                 done += 1
@@ -1016,11 +1228,10 @@ class BackupGroupService:
                 failed += 1
             self._update_progress(db, session, done, skipped, failed, total_bytes)
 
-        return {
-            "done": done, "skipped": skipped, "failed": failed,
-            "total_bytes": total_bytes, "stopped": False, "dataset": None,
-            "last_rec": last_rec,
-        }
+        return self._set_outcome(
+            written=True, done=done, skipped=skipped, failed=failed,
+            total_bytes=total_bytes, last_rec=last_rec,
+        )
 
     async def _recycle_for_space(
         self, db: Session, rec: BackupDisk, run: BackupRun, notes: List[str],
@@ -1079,6 +1290,90 @@ class BackupGroupService:
         except ValueError:
             start = 0
         return [order[(start + i) % len(order)] for i in range(copies)]
+
+    @staticmethod
+    def _next_in_ring(sets: List[BackupSet], current: BackupSet) -> Optional[BackupSet]:
+        """The set after ``current`` in cycle order (wrapping)."""
+        if not sets:
+            return None
+        order = [s.id for s in sets]
+        if current.id not in order:
+            return sets[0]
+        return sets[(order.index(current.id) + 1) % len(sets)]
+
+    # -- user prompts (waiting sessions) ------------------------------------
+    async def _prompt_user(
+        self, db: Session, session: BackupSession, kind: str,
+        message: str, options: tuple,
+    ) -> str:
+        """Pause the session and wait for the user to answer a question.
+
+        The session row flips to ``waiting`` so the UI and the alert can show
+        the question, and the worker parks on an asyncio event until
+        :meth:`respond_to_prompt` delivers the chosen action.  The wait is
+        unbounded on purpose: the session holds its group's lock, so cron
+        triggers report "waiting for your response" instead of piling up.
+        """
+        entry: Dict[str, Any] = {
+            "event": asyncio.Event(), "response": None, "options": list(options),
+        }
+        self._prompts[session.id] = entry
+        prior_phase = session.phase
+        session.status = SESSION_WAITING
+        session.phase = f"awaiting_{kind}"
+        session.error = message
+        group = self.get_group(db, session.group_id)
+        group.needs_disk = True
+        db.commit()
+        await self._notify(
+            f"backup:group:{session.group_id}:prompt",
+            f"Backup group '{group.name}' needs you: {message} "
+            "Open the Backup page to respond.",
+            "error", force=True,
+        )
+        await entry["event"].wait()
+        action = entry["response"] or "defer"
+        self._prompts.pop(session.id, None)
+        session.status = SESSION_RUNNING
+        session.phase = prior_phase or "sending"
+        session.error = None
+        db.commit()
+        return action
+
+    async def respond_to_prompt(self, db: Session, session_id: int, action: str) -> Dict[str, Any]:
+        """Deliver the user's answer to a waiting session's question."""
+        session = db.query(BackupSession).filter(BackupSession.id == session_id).first()
+        if not session:
+            raise NotFoundError(f"Backup session {session_id} not found")
+        if session.status != SESSION_WAITING:
+            raise ValidationError("This backup session is not waiting for a response")
+        entry = self._prompts.get(session_id)
+        if entry is None:
+            raise ValidationError(
+                "No pending prompt for this session (it may have been interrupted "
+                "by a restart)"
+            )
+        if action not in entry["options"]:
+            raise ValidationError(
+                f"Allowed responses: {', '.join(entry['options'])}"
+            )
+        entry["response"] = action
+        entry["event"].set()
+        logger.info(
+            "backup session %s prompt answered: %s", session_id, action,
+        )
+        return {"session_id": session_id, "action": action, "status": session.status}
+
+    def _prompt_view(self, session: BackupSession) -> Optional[Dict[str, Any]]:
+        """The question a waiting session is asking, for the API/UI."""
+        if session.status != SESSION_WAITING:
+            return None
+        entry = self._prompts.get(session.id)
+        return {
+            "kind": session.phase,
+            "message": session.error,
+            "options": list(entry["options"]) if entry else [],
+        }
 
     # -- session helpers --------------------------------------------------
     def _active_set(self, group: BackupGroup, sets: List[BackupSet]) -> BackupSet:
@@ -1280,16 +1575,18 @@ class BackupGroupService:
         except Exception:
             logger.warning("could not send backup alert %s", event_key, exc_info=True)
 
-    async def _notify_no_disk(
-        self, group: BackupGroup, bset: BackupSet, dataset: Optional[str] = None,
+    async def _notify_blocked(
+        self, group: BackupGroup, bset: Optional[BackupSet],
+        message: Optional[str] = None,
     ) -> None:
-        detail = f" for {dataset}" if dataset else ""
         await self._notify(
             f"backup:group:{group.id}:needs_disk",
-            f"Backup group '{group.name}' has no usable disk in "
-            f"{self._set_name(bset)}{detail}. Add a disk to that set or move the "
-            f"group to another set.",
-            "error",
+            message or (
+                f"Backup group '{group.name}' has no usable disk in "
+                f"{self._set_name(bset) if bset else 'its backup set'}. Add a disk "
+                "to that set or make another set active."
+            ),
+            "error", force=True,
         )
 
     async def _notify_promoted(self, group: BackupGroup, bset: BackupSet, dataset: str) -> None:

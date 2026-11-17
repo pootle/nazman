@@ -429,6 +429,10 @@ class NasManAPI {
         return this.request('GET', '/api/backup-groups/sessions/all');
     }
 
+    async respondBackupSession(sessionId, action) {
+        return this.request('POST', `/api/backup-groups/sessions/${sessionId}/respond`, { action });
+    }
+
     // Disk partition layout (system rebuild)
     async recreatePartitions(diskId, partitions) {
         return this.request('POST', `/api/disks/${diskId}/recreate-partitions`, { partitions });

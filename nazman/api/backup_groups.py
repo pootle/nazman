@@ -361,3 +361,27 @@ async def list_all_sessions(
         return await svc.list_sessions(db, limit=limit)
     except Exception as e:
         raise _fail(e)
+
+
+class RespondPromptRequest(BaseModel):
+    action: str = Field(..., min_length=1)
+
+
+@router.post("/sessions/{session_id}/respond")
+async def respond_session_prompt(
+    session_id: int,
+    body: RespondPromptRequest,
+    db: Session = Depends(get_db),
+    svc: BackupGroupService = Depends(get_backup_group_service),
+):
+    """Answer a session that paused to ask about an unusable backup set.
+
+    ``action`` is one of the options the session's ``prompt`` offered:
+    ``retry`` (after connecting or adding a disk), ``skip`` (move to the next
+    set, before anything has been written), ``defer`` (leave for later) or
+    ``abort``.
+    """
+    try:
+        return await svc.respond_to_prompt(db, session_id, body.action)
+    except Exception as e:
+        raise _fail(e)
