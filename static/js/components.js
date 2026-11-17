@@ -18,8 +18,10 @@ function escapeHtml(text) {
 // modal in the header. The server is the source of truth; toasts are still
 // shown instantly and fall back to toast-only when the journal is unreachable.
 
-// Alert function
-function showAlert(message, type = 'success', duration = 3000) {
+// Alert function. Completion toasts for work the server already journals
+// (backups, restores) pass { mirror: false } so the journal keeps a single,
+// detailed entry instead of a duplicate zero-value "ui" one.
+function showAlert(message, type = 'success', duration = 3000, options = {}) {
     const alert = document.createElement('div');
     alert.className = `alert alert-${type}`;
     alert.textContent = message;
@@ -28,6 +30,8 @@ function showAlert(message, type = 'success', duration = 3000) {
     setTimeout(() => {
         alert.remove();
     }, duration);
+
+    if (options.mirror === false) return;
 
     if (typeof api !== 'undefined' && api.postNotification) {
         const level = ['success', 'warning', 'error', 'info'].includes(type) ? type : 'info';
