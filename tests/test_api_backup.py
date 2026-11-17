@@ -123,7 +123,7 @@ async def test_respond_to_waiting_session_prompt(client, db_session):
     svc = get_container().backup_groups
     svc._prompts[session.id] = {
         "event": asyncio.Event(), "response": None,
-        "options": ["retry", "skip", "defer"],
+        "options": ["retry", "skip", "abort"],
     }
     try:
         resp = client.post(
@@ -136,7 +136,7 @@ async def test_respond_to_waiting_session_prompt(client, db_session):
 
         resp = client.post(
             f"/api/backup-groups/sessions/{session.id}/respond",
-            json={"action": "abort"},
+            json={"action": "defer"},
         )
         assert resp.status_code == 400
         assert "Allowed responses" in resp.json()["detail"]

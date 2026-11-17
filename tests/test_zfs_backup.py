@@ -615,10 +615,10 @@ async def test_group_advances_to_next_disk_when_full(db_session, tmp_path, monke
 
 @pytest.mark.asyncio
 async def test_group_blocks_when_no_disk_has_room(db_session, tmp_path, monkeypatch):
-    """A set with no room pauses the session to ask; deferring ends it blocked.
+    """A set with no room pauses the session to ask; aborting ends it blocked.
 
     With a single set there is nowhere to skip to, so the prompt only offers
-    retry or defer.
+    retry or abort.
     """
     group, sets, disks = _mk_group(db_session, tmp_path, disk_count=1)
     monkeypatch.setattr(Path, "is_mount", lambda self: True)
@@ -645,13 +645,13 @@ async def test_group_blocks_when_no_disk_has_room(db_session, tmp_path, monkeypa
         row = await _wait_waiting(db_session, session.id, task)
         assert row.phase == "awaiting_space"
         view = (await backup_groups.list_sessions(db_session, group_id=group.id))[0]
-        assert view["prompt"]["options"] == ["retry", "defer"]
-        await backup_groups.respond_to_prompt(db_session, session.id, "defer")
+        assert view["prompt"]["options"] == ["retry", "abort"]
+        await backup_groups.respond_to_prompt(db_session, session.id, "abort")
         result = await task
 
     assert result["status"] == "needs_disk"
     session_row = db_session.get(BackupSession, session.id)
-    assert "no disk with room" in session_row.error
+    assert "Backup aborted: no disk in backup set set 1 with room" in session_row.error
     assert db_session.get(BackupGroup, group.id).needs_disk is True
     keys = [c.args[0] for c in notify.call_args_list]
     assert f"backup:group:{group.id}:needs_disk" in keys
@@ -698,7 +698,7 @@ async def test_set_active_disk_blocks_during_running_session(db_session, tmp_pat
 
 @pytest.mark.asyncio
 async def test_group_needs_disk_when_set_has_no_media(db_session, tmp_path, monkeypatch):
-    """A set with no disks at all also asks the user; deferring leaves the
+    """A set with no disks at all also asks the user; aborting leaves the
     group blocked with a clear error."""
     group = BackupGroup(name="Empty")
     db_session.add(group)
@@ -717,11 +717,22 @@ async def test_group_needs_disk_when_set_has_no_media(db_session, tmp_path, monk
         assert row.phase == "awaiting_disk"
         # Nowhere to skip to with a single set, so skip is not offered.
         assert row.status == "waiting"
-        await backup_groups.respond_to_prompt(db_session, session.id, "defer")
+        await backup_groups.respond_to_prompt(db_session, session.id, "abort")
         result = await task
 
+        # A new attempt clears the stale flag before it even starts, and the
+        # prompt re-raises it when the same set proves unusable again.
+        session2 = await backup_groups.start_session(db_session, group.id, "full")
+        assert db_session.get(BackupGroup, group.id).needs_disk is False
+        task2 = asyncio.create_task(backup_groups.run_session(db_session, session2.id))
+        await _wait_waiting(db_session, session2.id, task2)
+        assert db_session.get(BackupGroup, group.id).needs_disk is True
+        await backup_groups.respond_to_prompt(db_session, session2.id, "abort")
+        result2 = await task2
+
     assert result["status"] == "needs_disk"
-    assert "No usable disk" in db_session.get(BackupSession, session.id).error
+    assert "Backup aborted" in db_session.get(BackupSession, session.id).error
+    assert result2["status"] == "needs_disk"
     keys = [c.args[0] for c in notify.call_args_list]
     assert f"backup:group:{group.id}:needs_disk" in keys
 
@@ -1736,11 +1747,11 @@ async def test_group_session_offline_disk_waits_for_user(db_session, tmp_path):
         # attempted or rotated.
         assert db_session.get(BackupGroup, group.id).needs_disk is True
         assert db_session.get(BackupSet, sets[0].id).last_used_at is None
-        await backup_groups.respond_to_prompt(db_session, session.id, "defer")
+        await backup_groups.respond_to_prompt(db_session, session.id, "abort")
         result = await task
 
     assert result["status"] == "needs_disk"
-    assert "left for later" in db_session.get(BackupSession, session.id).error
+    assert "Backup aborted" in db_session.get(BackupSession, session.id).error
     keys = [c.args[0] for c in notify.call_args_list]
     assert f"backup:group:{group.id}:needs_disk" in keys
     assert f"backup:group:{group.id}:prompt" in keys
@@ -1893,7 +1904,7 @@ async def test_group_session_refuses_second_trigger_while_waiting(db_session, tm
         with pytest.raises(ValidationError) as exc:
             await backup_groups.start_session(db_session, group.id, "full")
         assert "waiting for your response" in str(exc.value)
-        await backup_groups.respond_to_prompt(db_session, session.id, "defer")
+        await backup_groups.respond_to_prompt(db_session, session.id, "abort")
         await task
 
 

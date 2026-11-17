@@ -585,8 +585,7 @@ function sessionPromptPanel(s) {
     const buttons = {
         retry: '<button class="btn btn-primary btn-sm" onclick="respondBackupPrompt(' + s.id + ', \'retry\')">Retry now</button>',
         skip: '<button class="btn btn-secondary btn-sm" title="Leave this set out and back up to the next set in the ring (only possible before anything is written)" onclick="respondBackupPrompt(' + s.id + ', \'skip\')">Skip to next set</button>',
-        defer: '<button class="btn btn-secondary btn-sm" title="End this backup now; the next run will ask about the same set again" onclick="respondBackupPrompt(' + s.id + ', \'defer\')">Leave for later</button>',
-        abort: '<button class="btn btn-danger btn-sm" title="End this backup; nothing rotates, the set keeps what it has written" onclick="respondBackupPrompt(' + s.id + ', \'abort\')">Abort</button>',
+        abort: '<button class="btn btn-danger btn-sm" title="End this backup; nothing rotates, the group keeps needing a disk, and the next run asks about the same set again" onclick="respondBackupPrompt(' + s.id + ', \'abort\')">Abort</button>',
     };
     const btns = (p.options || []).map(o => buttons[o]).filter(Boolean).join(' ');
     return `<div class="backup-prompt">
@@ -627,7 +626,7 @@ function setDisksView(group, set) {
         const name = d.label || d.fs_uuid || `Disk ${d.id}`;
         return `<tr>
             <td>${i + 1}</td>
-            <td>${d.is_active ? '<span class="badge badge-active">writing</span> ' : ''}<strong>${name}</strong>
+            <td>${d.is_active ? '<span class="badge badge-active">active</span> ' : ''}<strong>${name}</strong>
                 <br><small class="text-muted">${d.status || ''}${d.mounted ? ' · mounted' : ''}</small></td>
             <td>${d.free_bytes != null ? formatBytes(d.free_bytes) : '—'}</td>
             <td>

@@ -7,7 +7,8 @@ active set, then rotates the group to the next set so the following trigger
 starts there.  A session never spans sets: when its set cannot be written
 (no disk mounts, or no disk has room) the session pauses and asks the user to
 retry after adding media, skip to the next set (only before anything has been
-written), or leave the problem for later — it never spills into another set.
+written), or abort — it never spills into another set.  Aborting ends the
+session without rotating, so the next trigger asks about the same set again.
 With ``copies`` > 1 one session deliberately targets several sets; one that
 cannot be written is skipped with a note instead of blocking the others.
 
@@ -835,6 +836,10 @@ class BackupGroupService:
                 "answer it on the Backup page first"
             )
 
+        # A new attempt supersedes the last failure: the needs-disk flag is
+        # re-raised if this session blocks again.
+        group.needs_disk = False
+
         session = BackupSession(
             group_id=group.id, trigger=backup_type,
             status=SESSION_RUNNING, phase="resolving", datasets_total=len(datasets),
@@ -876,12 +881,11 @@ class BackupGroupService:
 
         A session never spans sets.  When its set cannot be written the user is
         asked (see ``_write_one_set``): retry after supplying media, skip to the
-        next set (only before anything has been written), or leave it for
-        later.  With ``copies`` > 1 the same pass targets several sets by
-        design; a copy that cannot be written is skipped with a note.  On
-        success the group rotates to the set after the last one written, so
-        every set gets its turn and each stays exactly one backup behind the
-        most recent one.
+        next set (only before anything has been written), or abort.  With
+        ``copies`` > 1 the same pass targets several sets by design; a copy
+        that cannot be written is skipped with a note.  On success the group
+        rotates to the set after the last one written, so every set gets its
+        turn and each stays exactly one backup behind the most recent one.
         """
         group = self.get_group(db, session.group_id)
         datasets = self.group_datasets(db, group.id)
@@ -963,8 +967,8 @@ class BackupGroupService:
             db.commit()
 
         if blocked_error is not None:
-            # The user deferred or aborted: nothing rotates, the group stays on
-            # this set and the next trigger asks about it again.
+            # The user aborted: nothing rotates, the group stays on this set
+            # and the next trigger asks about it again.
             group.needs_disk = True
             db.commit()
             await self._notify_blocked(group, cur, blocked_error)
@@ -1052,8 +1056,8 @@ class BackupGroupService:
         - ``skipped_set``: this set could not be written and the session moves
           on — the user chose skip (only possible before anything was written
           to the set), or this is a ``copies`` target with prompting disabled.
-        - ``blocked``: the session stops here — the user chose to leave the
-          problem for later or to abort.  Nothing rotates.
+        - ``blocked``: the session stops here — the user aborted.  Nothing
+          rotates.
 
         A set is always written as a unit: once the first dataset of the
         session has landed on it, the only options are supplying media
@@ -1074,16 +1078,16 @@ class BackupGroupService:
                 action = await self._prompt_user(
                     db, session, "disk",
                     f"No usable disk in backup set {set_name}. Connect or add a "
-                    "disk to the set and retry, skip to the next set, or leave "
-                    "it for later.",
-                    options=("retry", "skip", "defer"),
+                    "disk to the set and retry, skip to the next set, or abort "
+                    "the backup.",
+                    options=("retry", "skip", "abort"),
                 )
             else:
                 action = await self._prompt_user(
                     db, session, "disk",
                     f"No usable disk in backup set {set_name}. Connect or add a "
-                    "disk to the set and retry, or leave it for later.",
-                    options=("retry", "defer"),
+                    "disk to the set and retry, or abort the backup.",
+                    options=("retry", "abort"),
                 )
             if action == "retry":
                 rec = await self._active_disk(db, bset)
@@ -1096,7 +1100,7 @@ class BackupGroupService:
                 )
             return self._set_outcome(
                 blocked=True,
-                error=f"No usable disk in backup set {set_name} (left for later)",
+                error=f"Backup aborted: no usable disk in backup set {set_name}",
             )
 
         if first_visit and session.trigger == "incremental":
@@ -1171,11 +1175,10 @@ class BackupGroupService:
                             failed=failed, total_bytes=total_bytes, last_rec=last_rec,
                         )
                     # Before anything is written the session can still move on
-                    # (skip if the ring allows, or defer); after the first write
-                    # it is retry or abort only — a session never spans sets.
-                    if done == 0:
-                        options = ("retry", "skip", "defer") if can_skip \
-                            else ("retry", "defer")
+                    # (skip if the ring allows); after the first write it is
+                    # retry or abort only — a session never spans sets.
+                    if done == 0 and can_skip:
+                        options = ("retry", "skip", "abort")
                     else:
                         options = ("retry", "abort")
                     action = await self._prompt_user(
@@ -1195,20 +1198,12 @@ class BackupGroupService:
                             failed=failed, total_bytes=total_bytes, last_rec=last_rec,
                             error=f"Backup set {set_name} is full",
                         )
-                    if action == "defer":
-                        return self._set_outcome(
-                            blocked=True, done=done, skipped=skipped, failed=failed,
-                            total_bytes=total_bytes, last_rec=last_rec,
-                            error=(
-                                f"Backup set {set_name} has no disk with room for "
-                                f"{dataset} (left for later)"
-                            ),
-                            dataset=dataset,
-                        )
                     return self._set_outcome(
                         blocked=True, done=done, skipped=skipped, failed=failed,
                         total_bytes=total_bytes, last_rec=last_rec,
                         error=(
+                            f"Backup aborted: no disk in backup set {set_name} "
+                            f"with room for {dataset}" if done == 0 else
                             f"Backup aborted: {dataset} did not fit in backup set {set_name}"
                         ),
                         dataset=dataset,
@@ -1332,7 +1327,7 @@ class BackupGroupService:
             "error", force=True,
         )
         await entry["event"].wait()
-        action = entry["response"] or "defer"
+        action = entry["response"] or "abort"
         self._prompts.pop(session.id, None)
         session.status = SESSION_RUNNING
         session.phase = prior_phase or "sending"

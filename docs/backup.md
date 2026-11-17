@@ -22,7 +22,9 @@ Three nested objects decide where your data goes:
   backup; each earlier set is one backup further behind.
 - A **disk** inside a set is a declared external drive. The set fills disks in
   order, so any one of them can be lost without breaking the group — the
-  remaining disks still hold a complete chain.
+  remaining disks still hold a complete chain. The set's **active** disk (the
+  one with the badge) is the one the next backup writes to; when it fills up,
+  the set moves on to the following disk.
 
 The first run on a set captures a **full** stream of every dataset in the
 group, plus the current configuration. Later runs send only what changed since
@@ -183,9 +185,10 @@ or silently picking a different set:
 - **Skip to next set** — offered only before anything has been written. The
   session moves to the next set in the ring; the skipped set stays one backup
   behind and gets its turn when the ring comes round.
-- **Leave for later** / **Abort** — ends the session. Nothing rotates: the
-  next run asks about the same set again, and the group shows **needs a disk**
-  until it is resolved.
+- **Abort** — ends the session. Nothing rotates: the next run asks about the
+  same set again, and the group shows **needs a disk** until it is resolved.
+  If some datasets had already been written, the session ends `partial` and
+  the set keeps them.
 
 Because a session never spans sets, each set always restores completely to
 its own most recent backup. With **Copies** set above 1 one session targets
@@ -220,9 +223,9 @@ you know it spanned two disks.
 
 When every disk in a set is full, or none of them will mount, the session
 **waits for you** instead of moving on: retry after adding media, skip to the
-next set (only before anything has been written), or leave it for later — see
+next set (only before anything has been written), or abort — see
 [When a backup needs you](#when-a-backup-needs-you). The group shows **needs a
-disk** until the question is resolved.
+disk** until a run succeeds.
 
 You can force the move to the next disk early with **Disk full — next** on a
 set, which is the same as clicking **Use** on the following disk.

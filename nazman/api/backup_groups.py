@@ -378,8 +378,8 @@ async def respond_session_prompt(
 
     ``action`` is one of the options the session's ``prompt`` offered:
     ``retry`` (after connecting or adding a disk), ``skip`` (move to the next
-    set, before anything has been written), ``defer`` (leave for later) or
-    ``abort``.
+    set, before anything has been written) or ``abort`` (end the session;
+    nothing rotates and the next run asks about the same set again).
     """
     try:
         return await svc.respond_to_prompt(db, session_id, body.action)
