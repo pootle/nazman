@@ -2339,9 +2339,100 @@ async def test_dev_path_derived_from_by_id_and_partition_number(db_session):
     db_session.add(none_disk)
     db_session.commit()
     assert zfs_backup_manager._dev_path(none_disk) is None
+
+
+def test_dev_path_falls_back_to_current_usb_port(db_session, tmp_path):
+    """A USB disk moved to another port keeps resolving: the recorded by-id
+    carries the old -<bus:dev> suffix, the present one the new one."""
+    by_id_dir = tmp_path / "by-id"
+    by_id_dir.mkdir()
+    target = tmp_path / "sde1"
+    target.write_text("")
+    (by_id_dir / "usb-X-1:0").symlink_to("../sde")
+    (by_id_dir / "usb-X-1:0-part1").symlink_to("../sde1")
+
+    d = Disk(by_id=str(by_id_dir / "usb-X-0:0"), model="USB", serial="X1",
+             size_bytes=10**11, disk_type="hdd", is_os_disk=False)
+    db_session.add(d)
+    db_session.flush()
+    rec = BackupDisk(mount_point="/tmp/x", fs_uuid="X")
+    rec.disk_id = d.id
+    db_session.add(rec)
+    db_session.commit()
+    assert zfs_backup_manager._dev_path(rec) == str(by_id_dir / "usb-X-1:0-part1")
     assert zfs_backup_manager._partition_number("/dev/disk/by-id/ata-X-part1") == 1
     assert zfs_backup_manager._partition_number("/dev/disk/by-id/ata-X-part7") == 7
     assert zfs_backup_manager._partition_number("/dev/sdb") == 1
+    assert zfs_backup_manager._partition_number("/dev/nvme0n1p3") == 3
+
+
+def _probe_rec():
+    return type("Rec", (), {
+        "fs_type": "ext4",
+        "partition_number": 1,
+        "disk": type("Disk", (), {"by_id": "/dev/disk/by-id/usb-X-0:0"})(),
+    })()
+
+
+@pytest.mark.asyncio
+async def test_probe_partition_usage_parses_dumpe2fs_stdout(monkeypatch):
+    """The superblock probe must parse dumpe2fs's stdout, not its stderr.
+
+    Regression: the probe once unpacked (stdout, stderr, rc) as (_, out, rc)
+    and parsed an empty stderr, so every unmounted disk fell back to the
+    physical disk size with a fake 0 free.
+    """
+    from nazman.managers import zfs_backup_manager as zbmod
+
+    sample = (
+        "dumpe2fs 1.47.2 (1-Jan-2025)\n"
+        "Filesystem UUID:          84e1b4e8-3f1f-4f82-b925-25e99a79c81f\n"
+        "Block count:              2441608704\n"
+        "Free blocks:              1815237903\n"
+        "Block size:               4096\n"
+    )
+    monkeypatch.setattr(zbmod.os.path, "exists", lambda p: True)
+
+    async def fake_run_command(cmd, **kwargs):
+        assert cmd == ["dumpe2fs", "-h", "/dev/disk/by-id/usb-X-0:0-part1"]
+        return sample, "", 0
+
+    monkeypatch.setattr(zbmod, "run_command", fake_run_command)
+    total, free = await zfs_backup_manager._probe_partition_usage(_probe_rec())
+    assert total == 2441608704 * 4096
+    assert free == 1815237903 * 4096
+
+
+@pytest.mark.asyncio
+async def test_probe_partition_usage_returns_none_on_probe_failure(monkeypatch):
+    from nazman.managers import zfs_backup_manager as zbmod
+
+    monkeypatch.setattr(zbmod.os.path, "exists", lambda p: True)
+
+    async def fake_run_command(cmd, **kwargs):
+        return "", "dumpe2fs: Permission denied", 13
+
+    monkeypatch.setattr(zbmod, "run_command", fake_run_command)
+    assert await zfs_backup_manager._probe_partition_usage(_probe_rec()) is None
+
+
+@pytest.mark.asyncio
+async def test_describe_set_reports_free_known(db_session, tmp_path):
+    group, sets, disks = _mk_group(db_session, tmp_path, disk_count=1)
+
+    with patch.object(zfs_backup_manager, "serialize_now", new=AsyncMock(
+            return_value={"status": "unmounted", "total_bytes": 1000,
+                         "free_bytes": 400, "free_known": True})):
+        view = await backup_groups.describe_set(db_session, sets[0].id)
+        assert view["free_known"] is True
+        assert view["free_bytes"] == 400
+
+    with patch.object(zfs_backup_manager, "serialize_now", new=AsyncMock(
+            return_value={"status": "offline", "total_bytes": 1000,
+                         "free_bytes": 0, "free_known": False})):
+        view = await backup_groups.describe_set(db_session, sets[0].id)
+        assert view["free_known"] is False
+        assert view["free_bytes"] == 0
 
 
 def test_backup_disk_requires_unique_disk_and_fs_uuid(db_session):

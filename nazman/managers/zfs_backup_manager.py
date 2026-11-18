@@ -16,7 +16,7 @@ from ..utils.exceptions import BackupError, BackupDiskNotFoundError, BackupRunNo
 from ..utils.validation import validate_dataset_name
 from ..utils.devices import (
     get_device_path, read_slot_uuids, resolve_slot_to_device, partition_by_id,
-    os_reserved_partition_names, kernel_base_name,
+    os_reserved_partition_names, kernel_base_name, resolve_usb_by_id,
 )
 from ..utils import zfs_query
 from ..utils import backup_manifest as bm
@@ -101,7 +101,19 @@ class ZfsBackupManager:
         """
         if not rec.disk:
             return None
-        return partition_by_id(rec.disk.by_id, rec.partition_number or 1)
+        dev = partition_by_id(rec.disk.by_id, rec.partition_number or 1)
+        if dev and os.path.exists(dev):
+            return dev
+        if dev and rec.disk.by_id:
+            # A USB disk changes by-id when moved to another port; the model +
+            # serial base is stable.  _probe_device still verifies the
+            # filesystem UUID, so a wrong match reads as ``mismatch``.
+            alt = resolve_usb_by_id(rec.disk.by_id)
+            if alt:
+                alt_dev = partition_by_id(alt, rec.partition_number or 1)
+                if alt_dev and os.path.exists(alt_dev):
+                    return alt_dev
+        return dev
 
     async def _probe_state(self, rec: BackupDisk) -> Dict[str, Any]:
         """Compute availability + capacity live (nothing is persisted).
@@ -110,15 +122,19 @@ class ZfsBackupManager:
         ``offline``.  Capacity is taken from the mounted filesystem when
         mounted, otherwise probed from the ext-family superblock (dumpe2fs) so
         the backup partition's free space is still reported while unmounted.
-        When neither is possible the physical disk size is shown with free=0.
+        When neither is possible the physical disk size is shown with
+        ``free_known`` False and free=0, so the UI can say "unknown" instead
+        of reporting a fake zero.
         """
         state = await self._probe_device(rec)
         total = free = 0
+        free_known = False
         if state == "mounted":
             try:
                 st = os.statvfs(rec.mount_point)
                 total = st.f_frsize * st.f_blocks
                 free = st.f_frsize * st.f_bavail
+                free_known = True
                 if free < (1 << 20):
                     state = "full"
             except OSError:
@@ -127,11 +143,17 @@ class ZfsBackupManager:
             usage = await self._probe_partition_usage(rec)
             if usage:
                 total, free = usage
+                free_known = True
                 if free < (1 << 20):
                     state = "full"
         if not total and rec.disk and rec.disk.size_bytes:
             total = rec.disk.size_bytes
-        return {"status": state, "total_bytes": total, "free_bytes": free}
+        return {
+            "status": state,
+            "total_bytes": total,
+            "free_bytes": free,
+            "free_known": free_known,
+        }
 
     async def _probe_partition_usage(self, rec: BackupDisk) -> Optional[Tuple[int, int]]:
         """Read an unmounted ext-family partition's total/free bytes via dumpe2fs.
@@ -144,10 +166,14 @@ class ZfsBackupManager:
             return None
         if (rec.fs_type or "ext4").lower() not in ("ext2", "ext3", "ext4"):
             return None
-        _, out, rc = await run_command(
+        out, err, rc = await run_command(
             ["dumpe2fs", "-h", dev], timeout=30, check=False, op="read", category="disk"
         )
         if rc != 0:
+            logger.warning(
+                "free-space probe failed for %s (dumpe2fs rc=%s): %s",
+                dev, rc, err.strip()[:200],
+            )
             return None
         blocks = free_blocks = block_size = None
         for line in out.splitlines():
@@ -158,6 +184,10 @@ class ZfsBackupManager:
             elif "Block size:" in line:
                 block_size = int(line.split(":", 1)[1].strip())
         if None in (blocks, free_blocks, block_size) or block_size <= 0:
+            logger.warning(
+                "free-space probe for %s returned no parsable superblock: %s",
+                dev, out.strip()[:200],
+            )
             return None
         return blocks * block_size, free_blocks * block_size
 

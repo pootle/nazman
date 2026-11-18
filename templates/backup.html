@@ -608,6 +608,12 @@ async function respondBackupPrompt(sessionId, action) {
 function setUsageView(set) {
     const total = set.total_bytes || 0;
     const free = set.free_bytes || 0;
+    if (!set.free_known) {
+        return `<div class="set-usage" title="Free space could not be read from this set's disks - check each disk's status below">
+            <div class="usage-bar"><div class="usage-fill usage-unknown"></div></div>
+            <small class="text-muted">free space unknown${total ? ' of ' + formatBytes(total) : ''}</small>
+        </div>`;
+    }
     const used = Math.max(total - free, 0);
     const pct = total ? Math.round((used / total) * 100) : 0;
     const danger = total && free / total < 0.1;
@@ -628,7 +634,7 @@ function setDisksView(group, set) {
             <td>${i + 1}</td>
             <td>${d.is_active ? '<span class="badge badge-active">active</span> ' : ''}<strong>${name}</strong>
                 <br><small class="text-muted">${d.status || ''}${d.mounted ? ' · mounted' : ''}</small></td>
-            <td>${d.free_bytes != null ? formatBytes(d.free_bytes) : '—'}</td>
+            <td>${d.free_bytes == null ? '—' : (d.free_known ? formatBytes(d.free_bytes) : 'unknown')}</td>
             <td>
                 ${d.is_active ? '' : `<button class="btn btn-secondary btn-sm" title="Write to this disk from the next run on" onclick="setActiveDisk(${group.id}, ${set.id}, ${d.id})">Use</button>`}
                 <button class="btn btn-danger btn-sm" title="Remove this disk from the set (its backups stay on the disk)" onclick="removeSetDisk(${group.id}, ${set.id}, ${d.id})">Remove</button>

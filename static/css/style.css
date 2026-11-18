@@ -570,6 +570,10 @@ body {
 }
 .usage-fill { height: 100%; background: #3498db; }
 .usage-fill.usage-danger { background: #e74c3c; }
+.usage-fill.usage-unknown {
+    width: 100%;
+    background: repeating-linear-gradient(45deg, #c9ced3 0 5px, #e4e6e8 5px 10px);
+}
 
 /* Forms */
 .form-group {

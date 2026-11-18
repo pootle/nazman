@@ -539,6 +539,7 @@ class BackupGroupService:
             disk_views.append(view)
         total = sum(d.get("total_bytes") or 0 for d in disk_views)
         free = sum(d.get("free_bytes") or 0 for d in disk_views)
+        free_known = all(d.get("free_known") for d in disk_views)
         return {
             "id": bset.id,
             "group_id": bset.group_id,

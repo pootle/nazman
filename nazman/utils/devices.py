@@ -131,6 +131,46 @@ def partition_by_id(disk_by_id: Optional[str], partition_number: int) -> Optiona
     return f"{disk_by_id}-part{partition_number}"
 
 
+_USB_BY_ID_RE = re.compile(r"^(usb-.+)-\d+:\d+$")
+
+
+def usb_by_id_base(by_id_path: Optional[str]) -> Optional[str]:
+    """The port-independent part of a USB by-id, or None for non-USB ids.
+
+    USB by-ids end in a ``-<bus:dev>`` port suffix that changes when the disk
+    moves to another port (``usb-WDC_...-0:0``); the model + serial base does
+    not, and is what identifies the physical disk across port moves.
+    """
+    if not by_id_path:
+        return None
+    m = _USB_BY_ID_RE.match(by_id_path.rsplit("/", 1)[-1])
+    return m.group(1) if m else None
+
+
+def resolve_usb_by_id(declared_by_id: Optional[str]) -> Optional[str]:
+    """Find the current by-id of a USB disk whose recorded path is gone.
+
+    A recorded path can vanish when a USB disk is moved to another port even
+    though the disk is still connected.  Returns the full by-id path of a
+    present disk with the same model + serial base, or None.  Callers must
+    still verify the filesystem (e.g. its UUID) before trusting the device.
+    """
+    base = usb_by_id_base(declared_by_id)
+    if not base:
+        return None
+    disk_dir = os.path.dirname(declared_by_id) or BY_ID_DIR
+    if not os.path.isdir(disk_dir):
+        return None
+    try:
+        names = os.listdir(disk_dir)
+    except OSError:
+        return None
+    for name in sorted(names):
+        if re.match(rf"^{re.escape(base)}-\d+:\d+$", name):
+            return f"{disk_dir}/{name}"
+    return None
+
+
 def strip_partition_suffix(name: str) -> str:
     """Strip a partition suffix from a kernel device name.
 
