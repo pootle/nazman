@@ -205,6 +205,21 @@ async def get_set(
         raise _fail(e)
 
 
+@router.get("/{group_id}/sets/{set_id}/backups")
+async def get_set_backups(
+    group_id: int,
+    set_id: int,
+    db: Session = Depends(get_db),
+    svc: BackupGroupService = Depends(get_backup_group_service),
+):
+    """A set's backup history: data runs with dates and sizes, plus the
+    config bundles captured on each of its disks."""
+    try:
+        return await svc.list_set_backups(db, set_id)
+    except Exception as e:
+        raise _fail(e)
+
+
 @router.patch("/{group_id}/sets/{set_id}")
 async def update_set(
     group_id: int,

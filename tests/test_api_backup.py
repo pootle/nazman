@@ -173,3 +173,38 @@ def test_restore_page_renders(client):
     resp = client.get("/restore")
     assert resp.status_code == 200
     assert "Rebuild This System" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_get_set_backups_endpoint(client, db_session):
+    """The set's Backups popup endpoint is wired to the service."""
+    from nazman.models.backup_zfs import BackupGroup, BackupSet
+
+    group = BackupGroup(name="SetBackedUp")
+    db_session.add(group)
+    db_session.commit()
+    bset = BackupSet(group_id=group.id, position=0, label="set 1")
+    db_session.add(bset)
+    db_session.commit()
+
+    with override_manager(get_backup_group_service) as mock:
+        mock.list_set_backups = AsyncMock(return_value={
+            "set_id": bset.id, "label": "set 1", "backups": [],
+            "total_bytes": 0, "config_backups": [],
+        })
+        response = client.get(f"/api/backup-groups/{group.id}/sets/{bset.id}/backups")
+        assert response.status_code == 200, response.text
+        assert response.json()["label"] == "set 1"
+        mock.list_set_backups.assert_awaited_once()
+        assert mock.list_set_backups.await_args.args[1] == bset.id
+
+
+@pytest.mark.asyncio
+async def test_get_set_backups_unknown_set(client, db_session):
+    from nazman.models.backup_zfs import BackupGroup
+
+    group = BackupGroup(name="SetBackedUpBare")
+    db_session.add(group)
+    db_session.commit()
+    response = client.get(f"/api/backup-groups/{group.id}/sets/99999/backups")
+    assert response.status_code == 400

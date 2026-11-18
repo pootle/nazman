@@ -551,7 +551,61 @@ class BackupGroupService:
             "disk_count": len(disk_views),
             "total_bytes": total,
             "free_bytes": free,
+            "free_known": free_known,
             "is_active": bset.id == bset.group.active_set_id if bset.group else False,
+        }
+
+    async def list_set_backups(self, db: Session, set_id: int) -> Dict[str, Any]:
+        """A set's backup history: its data runs plus each disk's config bundles.
+
+        Data runs come from the database - the same rows the sessions panel
+        shows, scoped to this set and newest first.  Config bundles are
+        recorded on the media itself, so each disk's volume manifest is read
+        on demand; a disk that cannot be read degrades to an error note
+        rather than failing the whole view.
+        """
+        bset = self.get_set(db, set_id)
+        runs = (
+            db.query(BackupRun)
+            .filter(BackupRun.backup_set_id == set_id)
+            .order_by(BackupRun.started_at.desc(), BackupRun.id.desc())
+            .all()
+        )
+        backups = [{
+            "id": run.id,
+            "session_id": run.session_id,
+            "dataset": run.dataset_name,
+            "type": run.backup_type,
+            "promoted_from": run.promoted_from,
+            "size_bytes": run.size_bytes or 0,
+            "status": run.status,
+            "started_at": run.started_at,
+            "completed_at": run.completed_at,
+        } for run in runs]
+        total_bytes = sum(b["size_bytes"] for b in backups if b["status"] == "success")
+        config = []
+        for rec in self.set_disks(db, set_id):
+            entry: Dict[str, Any] = {
+                "disk_id": rec.id, "label": rec.label,
+                "bundles": None, "error": None,
+            }
+            if self.zfs_backup is not None:
+                try:
+                    manifest = await self.zfs_backup.get_volume_manifest(db, rec.id)
+                    entry["bundles"] = [
+                        {"created_at": e.get("created_at"),
+                         "message": e.get("message")}
+                        for e in (manifest.get("config_backups") or [])
+                    ]
+                except Exception as e:
+                    entry["error"] = str(e)
+            config.append(entry)
+        return {
+            "set_id": bset.id,
+            "label": bset.label,
+            "backups": backups,
+            "total_bytes": total_bytes,
+            "config_backups": config,
         }
 
     def _session_view(self, session: Optional[BackupSession]) -> Optional[Dict[str, Any]]:

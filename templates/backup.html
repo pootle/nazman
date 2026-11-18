@@ -122,6 +122,21 @@
         </div>
     </div>
 </div>
+
+<div id="set-backups-modal" class="modal" style="display:none;">
+    <div class="modal-content" style="max-width:760px">
+        <div class="modal-header">
+            <h3 id="set-backups-title">Set Backups</h3>
+            <button class="close" onclick="hideModal('set-backups-modal')">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div id="set-backups-body"><p class="loading">Loading backups...</p></div>
+        </div>
+        <div class="modal-actions">
+            <button class="btn btn-secondary" onclick="hideModal('set-backups-modal')">Close</button>
+        </div>
+    </div>
+</div>
 <div id="group-modal" class="modal" style="display:none;">
     <div class="modal-content" style="max-width:600px">
         <div class="modal-header">
@@ -360,6 +375,56 @@ function renderManifest(m) {
         ${datasets.length ? datasets.map(d => `<div class="manifest-line"><code>${escapeHtml(d.name)}</code> <small class="text-muted">${(d.backups || []).length} stream(s)</small></div>`).join('') : '<p class="text-muted">None recorded.</p>'}
         <h4 style="margin:14px 0 6px">Config bundles (${configs.length})</h4>
         ${configs.length ? configs.map(c => `<div class="manifest-line"><code>${escapeHtml(c.id)}</code> <small class="text-muted">${formatDate(c.created_at)}</small></div>`).join('') : '<p class="text-muted">None recorded.</p>'}
+    `;
+}
+
+async function showSetBackups(groupId, setId) {
+    const set = (backupGroups || []).flatMap(g => g.sets || []).find(s => s.id === setId);
+    const label = set ? `Set ${(set.position || 0) + 1}${set.label ? ' ' + set.label : ''}` : 'Set Backups';
+    document.getElementById('set-backups-title').textContent = 'Backups — ' + label;
+    showModal('set-backups-modal');
+    const body = document.getElementById('set-backups-body');
+    body.innerHTML = createLoading();
+    try {
+        const data = await api.getSetBackups(groupId, setId);
+        renderSetBackups(data);
+    } catch (e) {
+        body.innerHTML = createErrorState('Failed to load backups: ' + e.message);
+    }
+}
+
+function runStatusText(status) {
+    if (status === 'failed') return '<span class="status-faulted">failed</span>';
+    if (status === 'skipped') return '<span class="text-muted">skipped</span>';
+    return status || '';
+}
+
+function renderSetBackups(data) {
+    const runs = data.backups || [];
+    const rows = runs.map(b => `<tr>
+        <td>${formatDate(b.started_at)}</td>
+        <td><code>${escapeHtml(b.dataset)}</code></td>
+        <td>${b.type}${b.promoted_from ? ` <small class="text-muted">(promoted from ${escapeHtml(b.promoted_from)})</small>` : ''}</td>
+        <td>${formatBytes(b.size_bytes)}</td>
+        <td>${runStatusText(b.status)}</td>
+    </tr>`).join('');
+    const config = (data.config_backups || []).map(c => {
+        const name = escapeHtml(c.label || ('Disk ' + c.disk_id));
+        if (c.error) return `<p class="text-muted">${name}: ${escapeHtml(c.error)}</p>`;
+        if (!c.bundles) return `<p class="text-muted">${name}: unavailable</p>`;
+        if (!c.bundles.length) return `<p class="text-muted">${name}: no config bundles</p>`;
+        return `<p class="text-muted" style="margin:8px 0 4px;">${name}</p>` +
+            c.bundles.map(b => `<div class="manifest-line"><small class="text-muted">${formatDate(b.created_at)}</small> — ${escapeHtml(b.message || '')}</div>`).join('');
+    }).join('');
+    document.getElementById('set-backups-body').innerHTML = `
+        <h4 style="margin:0 0 6px">Data backups (${runs.length})</h4>
+        ${runs.length ? `<table class="data-table">
+            <thead><tr><th>Date</th><th>Dataset</th><th>Type</th><th>Size</th><th>Status</th></tr></thead>
+            <tbody>${rows}</tbody>
+        </table>
+        <p class="text-muted">${formatBytes(data.total_bytes || 0)} written in total</p>` : '<p class="text-muted">No backups written to this set yet.</p>'}
+        <h4 style="margin:14px 0 6px">Config bundles</h4>
+        ${config || '<p class="text-muted">No disks in this set.</p>'}
     `;
 }
 
@@ -667,6 +732,7 @@ function setView(group, set) {
             <span style="flex:1"></span>
             ${set.is_active ? '' : `<button class="btn btn-secondary btn-sm" title="Use this set from the next run on" onclick="activateSet(${group.id}, ${set.id})">Make active</button>`}
             ${set.disk_count ? `<button class="btn btn-secondary btn-sm" title="Mark the current disk full and move to the next one in this set" onclick="advanceSet(${group.id}, ${set.id})">Disk full — next</button>` : ''}
+            <button class="btn btn-secondary btn-sm" title="Backups written to this set: dates, types, sizes, and the config bundles on its disks" onclick="showSetBackups(${group.id}, ${set.id})">Backups</button>
             <button class="btn btn-danger btn-sm" title="Delete this set (backups stay on the disks)" onclick="removeSet(${group.id}, ${set.id})">Delete</button>
         </div>
         ${setUsageView(set)}

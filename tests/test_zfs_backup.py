@@ -5,7 +5,7 @@ import json
 import os
 import pytest
 from contextlib import ExitStack, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch, AsyncMock, MagicMock
 
@@ -2433,6 +2433,55 @@ async def test_describe_set_reports_free_known(db_session, tmp_path):
         view = await backup_groups.describe_set(db_session, sets[0].id)
         assert view["free_known"] is False
         assert view["free_bytes"] == 0
+
+
+@pytest.mark.asyncio
+async def test_list_set_backups_scopes_runs_to_set(db_session, tmp_path):
+    """The set's Backups popup reads its own runs, newest first, plus each
+    disk's config bundles; the total only counts successful runs."""
+    group, sets, disks = _mk_group(db_session, tmp_path, disk_count=2)
+
+    def add_run(set_id, dataset, size, status, minutes_ago):
+        run = BackupRun(
+            group_id=group.id, backup_set_id=set_id, dataset_name=dataset,
+            backup_disk_id=disks[0].id, backup_type="full",
+            size_bytes=size, status=status,
+            started_at=datetime.now(timezone.utc) - timedelta(minutes=minutes_ago),
+        )
+        db_session.add(run)
+        db_session.flush()
+
+    add_run(sets[0].id, "tank/media", 1000, "success", 120)
+    add_run(sets[0].id, "tank/docs", 500, "failed", 60)
+    add_run(sets[1].id, "tank/media", 999, "success", 30)
+    db_session.commit()
+
+    with patch.object(zfs_backup_manager, "get_volume_manifest", new=AsyncMock(
+            return_value={"config_backups": [
+                {"created_at": "2026-11-17T10:00:00+00:00",
+                 "message": "Configuration backup - 20261117-100000"},
+            ]})):
+        view = await backup_groups.list_set_backups(db_session, sets[0].id)
+
+    assert [b["dataset"] for b in view["backups"]] == ["tank/docs", "tank/media"]
+    assert view["total_bytes"] == 1000
+    assert len(view["config_backups"]) == 1
+    assert view["config_backups"][0]["bundles"][0]["message"].startswith(
+        "Configuration backup")
+
+
+@pytest.mark.asyncio
+async def test_list_set_backups_degrades_when_disk_unreadable(db_session, tmp_path):
+    """An unreadable disk yields an error note, not a failed view."""
+    group, sets, disks = _mk_group(db_session, tmp_path, disk_count=1)
+
+    with patch.object(zfs_backup_manager, "get_volume_manifest", new=AsyncMock(
+            side_effect=BackupError("disk not found"))):
+        view = await backup_groups.list_set_backups(db_session, sets[0].id)
+
+    assert view["backups"] == []
+    assert [c["error"] for c in view["config_backups"]] == ["disk not found"]
+    assert all(c["bundles"] is None for c in view["config_backups"])
 
 
 def test_backup_disk_requires_unique_disk_and_fs_uuid(db_session):

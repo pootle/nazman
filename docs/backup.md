@@ -19,7 +19,10 @@ Three nested objects decide where your data goes:
   one per backup, in position order, wrapping around at the end: with three
   sets the first backup goes to set 1, the second to set 2, the third to set
   3, the fourth to set 1 again. The set written last holds the most recent
-  backup; each earlier set is one backup further behind.
+  backup; each earlier set is one backup further behind. A set's **Backups**
+  button lists everything written to it — each run's date, type and size, plus
+  the configuration bundles captured on its disks — without digging through the
+  sessions panel.
 - A **disk** inside a set is a declared external drive. The set fills disks in
   order, so any one of them can be lost without breaking the group — the
   remaining disks still hold a complete chain. The set's **active** disk (the

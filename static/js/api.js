@@ -389,6 +389,10 @@ class NasManAPI {
         return this.request('GET', `/api/backup-groups/${groupId}/sets`);
     }
 
+    async getSetBackups(groupId, setId) {
+        return this.request('GET', `/api/backup-groups/${groupId}/sets/${setId}/backups`);
+    }
+
     async updateGroupSet(groupId, setId, payload) {
         return this.request('PATCH', `/api/backup-groups/${groupId}/sets/${setId}`, payload);
     }
