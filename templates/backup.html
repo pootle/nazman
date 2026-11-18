@@ -11,9 +11,13 @@
         later runs send only what changed. Full and incremental runs are compact ZFS snapshot-streams.</p>
 
     <!-- Backup Disks -->
-    <div class="card">
+    <div class="card" id="backup-disks-card">
         <div class="card-header">
-            <h2><i class="fas fa-hdd"></i> Backup Disks</h2>
+            <h2 class="card-toggle" onclick="toggleBackupDisks()" title="Collapse or expand this section">
+                <i class="fas fa-hdd"></i> Backup Disks
+                <i class="fas fa-chevron-down" id="backup-disks-toggle-icon"></i>
+                <span id="backup-disks-warn" class="status-faulted" style="display:none"></span>
+            </h2>
             <button class="btn btn-secondary" onclick="loadBackupDisks()">
                 <i class="fas fa-sync-alt"></i> Refresh
             </button>
@@ -232,11 +236,33 @@ let usedDisks = [];
 
 async function loadZfsBackup() {
     // The group panel offers backup disks when building a set, so disks load first.
+    initBackupDisksCollapse();
     await loadBackupDisks();
     await Promise.all([
         loadBackupGroups(),
         loadBackupSessions()
     ]);
+}
+
+const BACKUP_DISKS_COLLAPSED_KEY = 'nazman.backup-disks-collapsed';
+
+function toggleBackupDisks(force) {
+    const card = document.getElementById('backup-disks-card');
+    if (!card) return;
+    const collapsed = force === undefined ? !card.classList.contains('card-collapsed') : force;
+    card.classList.toggle('card-collapsed', collapsed);
+    const icon = document.getElementById('backup-disks-toggle-icon');
+    if (icon) {
+        icon.classList.toggle('fa-chevron-down', !collapsed);
+        icon.classList.toggle('fa-chevron-right', collapsed);
+    }
+    try { localStorage.setItem(BACKUP_DISKS_COLLAPSED_KEY, collapsed ? '1' : '0'); } catch (e) { /* private browsing */ }
+}
+
+function initBackupDisksCollapse() {
+    let saved = null;
+    try { saved = localStorage.getItem(BACKUP_DISKS_COLLAPSED_KEY); } catch (e) { /* private browsing */ }
+    toggleBackupDisks(saved !== '0');
 }
 
 function formatBytes(n) {
@@ -306,6 +332,12 @@ function backupStatusBadge(status) {
 
 function renderBackupDisks() {
     const c = document.getElementById('backup-disks');
+    const warn = backupDisks.filter(d => ['offline', 'mismatch', 'full'].includes(d.status)).length;
+    const warnEl = document.getElementById('backup-disks-warn');
+    if (warnEl) {
+        warnEl.textContent = warn ? `${warn} need attention` : '';
+        warnEl.style.display = warn ? '' : 'none';
+    }
     if (backupDisks.length === 0) {
         c.innerHTML = createEmptyState('No backup disks declared yet.');
         return;

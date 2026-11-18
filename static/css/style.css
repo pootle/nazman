@@ -184,6 +184,9 @@ body {
     gap: 10px;
 }
 
+.card-header h2.card-toggle { cursor: pointer; user-select: none; }
+.card-collapsed .card-body { display: none; }
+
 .card-body {
     padding: 20px;
 }
