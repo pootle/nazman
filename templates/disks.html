@@ -192,7 +192,7 @@ function powerCell(disk) {
     if (p.error) {
         return `<span class="badge badge-removed" title="${escapeHtml(p.error)}">no timer</span>`;
     }
-    return '<span class="text-muted" title="Waiting for the disk watcher's next tick">…</span>';
+    return '<span class="text-muted" title="Waiting for the next watcher tick">…</span>';
 }
 
 function roleBadge(disk) {
