@@ -1248,6 +1248,65 @@ code.event-cmd {
     background: var(--primary-color, #3498db);
     color: #fff;
 }
+.disk-picker {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    justify-content: flex-end;
+}
+.disk-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+    background: var(--card-bg);
+    color: var(--text-muted, #888);
+}
+.disk-chip input {
+    display: none;
+}
+.disk-chip.selected {
+    border-color: var(--primary-color, #3498db);
+    color: var(--primary-color, #3498db);
+    background: rgba(52, 152, 219, 0.08);
+}
+.temp-tiles {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+.temp-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 8px 14px;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: var(--card-bg);
+    min-width: 72px;
+}
+.temp-disk {
+    font-size: 12px;
+    color: var(--text-muted, #888);
+}
+.temp-value {
+    font-size: 18px;
+    font-weight: 600;
+}
+.temp-value.temp-ok { color: #27ae60; }
+.temp-value.temp-warn { color: #f39c12; }
+.temp-value.temp-hot { color: #e74c3c; }
+.temp-value.temp-none { color: var(--text-muted, #888); }
+.mon-temp-chart {
+    height: 180px;
+    margin-bottom: 8px;
+}
 
 /* ── Metric logging operation card ───────────────────────────── */
 .operations-grid {

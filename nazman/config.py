@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     monitoring_refresh_interval: int = 5
     monitoring_history_size: int = 12
     monitoring_enable_websocket: bool = True
+    monitoring_temperature_interval: int = 60
     network_interface: str = ""
 
     # Alerting (Telegram)

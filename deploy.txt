@@ -47,6 +47,7 @@ nazman/utils/devices.py
 nazman/utils/zfs_query.py
 nazman/utils/backup_manifest.py
 nazman/utils/provisioning.py
+nazman/utils/temperature.py
 nazman/utils/paths.py
 nazman/utils/telegram.py
 nazman/api/__init__.py

@@ -2,10 +2,12 @@ import os
 import time
 
 import pytest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from nazman.main import app
 from nazman.managers.metrics_store import MetricsStore, SYSTEM_POOL
 from nazman.models.pool import Pool
+from nazman.wiring import get_metrics_manager
 
 
 @pytest.fixture()
@@ -93,3 +95,22 @@ def test_summary(client, db_session, metric_store):
     assert "disks" in data
     assert "logging" in data
     assert data["logging"]["enabled"].get("tank") is True
+
+
+def test_summary_includes_temperatures(client, db_session, metric_store):
+    db_session.add(Pool(name="tank"))
+    db_session.commit()
+
+    stub = MagicMock()
+    stub.disk_series_names.return_value = {}
+    stub.latest_temperatures.return_value = {"sda": 35}
+    stub.get_series.return_value = [{"ts": 1.0, "value": 35.0}]
+    app.dependency_overrides[get_metrics_manager] = lambda: stub
+    try:
+        resp = client.get("/api/monitoring/summary")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["temperatures"]["sda"][0]["value"] == 35.0
+        stub.get_series.assert_any_call("temp_sda")
+    finally:
+        app.dependency_overrides.pop(get_metrics_manager, None)

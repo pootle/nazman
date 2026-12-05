@@ -9,13 +9,23 @@
     <div class="card">
         <div class="card-header">
             <h2><i class="fas fa-hdd"></i> Pool Disk Utilisation</h2>
-            <select id="mon-pool-select" class="pool-select">
-                <option value="">Select pool</option>
-            </select>
+            <div id="mon-disk-picker" class="disk-picker"></div>
         </div>
         <div class="card-body">
             <canvas id="mon-disk-chart" class="mon-chart mon-disk-chart"></canvas>
             <div id="mon-disk-legend" class="disk-legend"></div>
+        </div>
+    </div>
+
+    <!-- Disk temperatures -->
+    <div class="card">
+        <div class="card-header">
+            <h2><i class="fas fa-thermometer-half"></i> Disk Temperatures</h2>
+        </div>
+        <div class="card-body">
+            <div id="mon-temp-tiles" class="temp-tiles"></div>
+            <canvas id="mon-temp-chart" class="mon-chart mon-temp-chart"></canvas>
+            <div id="mon-temp-legend" class="disk-legend"></div>
         </div>
     </div>
 
@@ -68,32 +78,73 @@
 {% block scripts %}
 <script>
 const MON_POLL_INTERVAL = 5000;
+const MON_DISKS_KEY = 'nazman_mon_disks';
 let monPollTimer = null;
 let monPoolsMap = {};
-let monSelectedPool = '';
+let monBasePools = {};
+let monAvailableDisks = [];
+let monSelectedDisks = new Set();
+let monDisksInitialised = false;
 let monDays = 7;
 const SYSTEM_COLORS = { cpu: '#3498db', memory: '#9b59b6', net: '#16a085' };
 
-function setMonPoolSelect(poolsMap) {
-    const sel = document.getElementById('mon-pool-select');
-    const names = Object.keys(poolsMap || {});
-    const current = sel.value;
-    const existing = Array.from(sel.options).map(o => o.value);
-    const same = names.length === existing.length - 1 && names.every(n => existing.includes(n));
-    if (!same) {
-        sel.innerHTML = '<option value="">Select pool</option>';
-        names.forEach(n => {
-            const o = document.createElement('option');
-            o.value = n;
-            o.textContent = n;
-            sel.appendChild(o);
+function invertPoolsMap(poolsMap) {
+    const basePools = {};
+    Object.keys(poolsMap || {}).forEach(pool => {
+        (poolsMap[pool] || []).forEach(base => {
+            if (!basePools[base]) basePools[base] = pool;
         });
-    }
-    if (monSelectedPool && poolsMap[monSelectedPool] !== undefined) {
-        sel.value = monSelectedPool;
+    });
+    return basePools;
+}
+
+function persistMonDisks() {
+    localStorage.setItem(MON_DISKS_KEY,
+        JSON.stringify(monAvailableDisks.filter(b => monSelectedDisks.has(b))));
+}
+
+function initMonDisks() {
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(MON_DISKS_KEY)); } catch (e) { saved = null; }
+    if (!Array.isArray(saved)) {
+        monSelectedDisks = new Set(monAvailableDisks);
     } else {
-        sel.value = '';
+        monSelectedDisks = new Set(saved.filter(b => monAvailableDisks.includes(b)));
     }
+    monDisksInitialised = true;
+    persistMonDisks();
+}
+
+function renderDiskPicker() {
+    const picker = document.getElementById('mon-disk-picker');
+    const key = monAvailableDisks.join(',');
+    if (picker.dataset.key === key) return;
+    picker.dataset.key = key;
+    picker.innerHTML = '';
+    monAvailableDisks.forEach(base => {
+        const label = document.createElement('label');
+        label.className = 'disk-chip' + (monSelectedDisks.has(base) ? ' selected' : '');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = monSelectedDisks.has(base);
+        const span = document.createElement('span');
+        span.textContent = base;
+        label.appendChild(cb);
+        label.appendChild(span);
+        cb.addEventListener('change', function() {
+            if (cb.checked) monSelectedDisks.add(base);
+            else monSelectedDisks.delete(base);
+            label.classList.toggle('selected', cb.checked);
+            persistMonDisks();
+            drawLive();
+            updateHistoryStatus();
+        });
+        picker.appendChild(label);
+    });
+}
+
+function selectedDiskBases() {
+    return monAvailableDisks.filter(b => monSelectedDisks.has(b));
 }
 
 function drawLive() {
@@ -101,10 +152,8 @@ function drawLive() {
     drawSparkline('mon-mem-chart', monLiveMem, SYSTEM_COLORS.memory);
     drawSparkline('mon-net-chart', monLiveNet, SYSTEM_COLORS.net);
 
-    const sel = document.getElementById('mon-pool-select');
-    const bases = sel.value ? (monPoolsMap[sel.value] || []) : [];
     const seriesList = [];
-    bases.forEach(base => {
+    selectedDiskBases().forEach(base => {
         const data = (monLiveDisks[base] || []).map(s => s.value);
         if (data.length) seriesList.push({ name: base, data: data });
     });
@@ -113,26 +162,55 @@ function drawLive() {
     const legend = document.getElementById('mon-disk-legend');
     legend.innerHTML = seriesList.length
         ? seriesList.map((s, i) => `<span class="legend-item"><span class="legend-swatch" style="background:${colors[i]}"></span>${s.name}</span>`).join('')
-        : '<span class="legend-item muted">No disks in this pool</span>';
+        : '<span class="legend-item muted">No disks selected</span>';
 }
 
 let monLiveCpu = [];
 let monLiveMem = [];
 let monLiveNet = [];
 let monLiveDisks = {};
+let monLiveTemps = {};
+
+function tempClass(value) {
+    if (value === null || value === undefined) return 'temp-none';
+    if (value < 45) return 'temp-ok';
+    if (value < 60) return 'temp-warn';
+    return 'temp-hot';
+}
+
+function drawTemps() {
+    const tiles = document.getElementById('mon-temp-tiles');
+    const bases = Object.keys(monLiveTemps).sort();
+    const seriesList = [];
+    tiles.innerHTML = bases.length
+        ? bases.map(base => {
+            const series = monLiveTemps[base] || [];
+            const cur = series.length ? series[series.length - 1].value : null;
+            seriesList.push({ name: base, data: series.map(s => s.value) });
+            return `<div class="temp-tile"><span class="temp-disk">${base}</span>` +
+                `<span class="temp-value ${tempClass(cur)}">${cur === null ? '--' : Math.round(cur) + '°C'}</span></div>`;
+        }).join('')
+        : '<span class="memory-detail">No temperature data yet — pool disks are polled for SMART temperature every minute.</span>';
+    const colors = seriesList.map(s => seriesColor(s.name));
+    drawAutoscaleLines('mon-temp-chart', seriesList, colors, { unit: '°' });
+    const legend = document.getElementById('mon-temp-legend');
+    legend.innerHTML = seriesList.map((s, i) => `<span class="legend-item"><span class="legend-swatch" style="background:${colors[i]}"></span>${s.name}</span>`).join('');
+}
 
 async function pollMonLive() {
     try {
         const m = await api.getMonitoringSummary();
         monPoolsMap = m.pools || {};
-        setMonPoolSelect(monPoolsMap);
-        const sel = document.getElementById('mon-pool-select');
-        if (sel.value) monSelectedPool = sel.value;
+        monBasePools = invertPoolsMap(monPoolsMap);
+        monAvailableDisks = Object.keys(monBasePools).sort();
+        if (!monDisksInitialised) initMonDisks();
+        renderDiskPicker();
 
         monLiveCpu = (m.cpu || []).map(s => s.value);
         monLiveMem = (m.memory || []).map(s => s.value);
         monLiveNet = (m.net || []).map(s => s.value);
         monLiveDisks = m.disks || {};
+        monLiveTemps = m.temperatures || {};
 
         const cpuCur = monLiveCpu.length ? monLiveCpu[monLiveCpu.length - 1] : 0;
         const memCur = monLiveMem.length ? monLiveMem[monLiveMem.length - 1] : 0;
@@ -150,6 +228,7 @@ async function pollMonLive() {
         document.getElementById('mon-mem-detail').textContent = '--';
 
         drawLive();
+        drawTemps();
         updateHistoryStatus();
     } catch (e) {
         console.error('Live poll failed:', e);
@@ -161,41 +240,59 @@ async function updateHistoryStatus() {
     try {
         logging = await api.getLoggingState();
     } catch (e) { return; }
-    const on = (logging.enabled && logging.enabled[monSelectedPool]) || false;
     const status = document.getElementById('mon-history-status');
-    if (!monSelectedPool) {
-        status.textContent = 'Select a pool above to view its disk history.';
-    } else if (!on) {
-        status.textContent = 'Metric logging is off for this pool — enable it on the Pools page to record history.';
+    const bases = selectedDiskBases();
+    if (!bases.length) {
+        status.textContent = 'Select disks above to view their recorded history.';
+        return;
+    }
+    const enabled = logging.enabled || {};
+    const on = bases.filter(b => monBasePools[b] && enabled[monBasePools[b]]);
+    if (!on.length) {
+        status.textContent = 'Metric logging is off for the selected disks — enable it on the Pools page to record history.';
+    } else if (on.length < bases.length) {
+        status.textContent = 'Logging is on for ' + on.length + ' of ' + bases.length +
+            ' selected disk(s) (' + logging.retention_days + ' day retention).';
     } else {
-        status.textContent = 'Showing recorded history for ' + (monSelectedPool) + ' (' + logging.retention_days + ' day retention).';
+        status.textContent = 'Showing recorded history for ' + bases.length +
+            ' disk(s) (' + logging.retention_days + ' day retention).';
     }
 }
 
 async function loadMonHistory() {
-    if (!monSelectedPool) {
-        showAlert('Select a pool to view history', 'info');
+    const bases = selectedDiskBases();
+    if (!bases.length) {
+        showAlert('Select at least one disk to view history', 'info');
         return;
     }
     const status = document.getElementById('mon-history-status');
     status.textContent = 'Loading history...';
 
-    const diskHist = await api.getMonitoringHistory(monSelectedPool, 'disk', monDays);
-    const diskSeries = Object.keys(diskHist.series || {}).map(dev => ({
-        name: dev,
-        data: diskHist.series[dev].map(s => s.value)
-    }));
-    const diskColors = diskSeries.map(s => seriesColor(s.name));
-    drawMultiline('mon-history-chart', diskSeries, diskColors);
+    const seriesByName = {};
+    for (const base of bases) {
+        const pool = monBasePools[base];
+        if (!pool) continue;
+        try {
+            const hist = await api.getMonitoringHistory(pool, 'disk', monDays, base);
+            const series = (hist.series || {})[base] || [];
+            if (series.length) seriesByName[base] = series.map(s => s.value);
+        } catch (e) {
+            console.error('History load failed for', base, e);
+        }
+    }
+
+    const seriesList = Object.keys(seriesByName).map(name => ({ name, data: seriesByName[name] }));
+    const colors = seriesList.map(s => seriesColor(s.name));
+    drawMultiline('mon-history-chart', seriesList, colors);
     const legend = document.getElementById('mon-history-legend');
-    legend.innerHTML = diskSeries.length
-        ? diskSeries.map((s, i) => `<span class="legend-item"><span class="legend-swatch" style="background:${diskColors[i]}"></span>${s.name}</span>`).join('')
-        : '<span class="legend-item muted">No recorded history for this pool</span>';
+    legend.innerHTML = seriesList.length
+        ? seriesList.map((s, i) => `<span class="legend-item"><span class="legend-swatch" style="background:${colors[i]}"></span>${s.name}</span>`).join('')
+        : '<span class="legend-item muted">No recorded history for the selected disks</span>';
 
     const rangeLabel = monDays < 1
         ? (monDays === 0.0416667 ? '1h' : '6h')
         : (monDays + 'd');
-    status.textContent = 'Loaded history for ' + monSelectedPool + ' (last ' + rangeLabel + ').';
+    status.textContent = 'Loaded history for ' + seriesList.length + ' disk(s) (last ' + rangeLabel + ').';
 }
 
 function loadMonitoringPage() {
@@ -203,12 +300,6 @@ function loadMonitoringPage() {
 }
 
 document.addEventListener('DOMContentLoaded', function() {
-    document.getElementById('mon-pool-select').addEventListener('change', function() {
-        monSelectedPool = this.value;
-        if (monSelectedPool) localStorage.setItem('nazman_mon_pool', monSelectedPool);
-        else localStorage.removeItem('nazman_mon_pool');
-        updateHistoryStatus();
-    });
     document.querySelectorAll('.hist-range').forEach(btn => {
         btn.addEventListener('click', function() {
             document.querySelectorAll('.hist-range').forEach(b => b.classList.remove('active'));
@@ -217,7 +308,6 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     });
     document.getElementById('mon-load-history').addEventListener('click', loadMonHistory);
-    monSelectedPool = localStorage.getItem('nazman_mon_pool') || '';
     loadMonitoringPage();
     monPollTimer = setInterval(pollMonLive, MON_POLL_INTERVAL);
 });

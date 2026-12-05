@@ -1,7 +1,7 @@
 import asyncio
 
 import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, AsyncMock
 
 from nazman.managers.metrics_manager import MetricsManager
 
@@ -179,3 +179,66 @@ def test_normalize_base_name_resolves_by_id_alias():
          patch("os.path.realpath",
                side_effect=lambda p: "/dev/sdc1" if p == f"/dev/disk/by-id/{alias}" else p):
         assert normalize_base_name(alias) == "sdc"
+
+
+@pytest.mark.asyncio
+async def test_collect_temperatures_reads_pool_disks():
+    """Temperatures are collected for every unique base disk of imported pools."""
+    zfs = MagicMock()
+    zfs.get_pool_members = AsyncMock(return_value={
+        "/dev/sda1": "tank",
+        "/dev/nvme0n1p1": "tank",
+        "/dev/nvme0n1p2": "tank",
+    })
+    mgr = MetricsManager(zfs=zfs)
+    temps_by_disk = {"sda": 35, "nvme0n1": None}
+
+    async def fake_read(path):
+        return temps_by_disk[path.rsplit("/", 1)[-1]]
+
+    with patch("nazman.managers.metrics_manager.read_disk_temperature",
+               side_effect=fake_read) as read:
+        temps = await mgr.collect_temperatures()
+
+    assert temps == {"sda": 35}
+    assert mgr.latest_temperatures() == {"sda": 35}
+    assert mgr.get_series("temp_sda")[-1]["value"] == 35.0
+    assert [c[0][0] for c in read.call_args_list] == ["/dev/nvme0n1", "/dev/sda"]
+
+
+@pytest.mark.asyncio
+async def test_collect_temperatures_without_zfs():
+    mgr = MetricsManager()
+    assert await mgr.collect_temperatures() == {}
+    assert mgr.latest_temperatures() == {}
+
+
+@pytest.mark.asyncio
+async def test_collect_temperatures_resets_stale_disks():
+    """A disk that left the pool drops out of the latest readings."""
+    zfs = MagicMock()
+    zfs.get_pool_members = AsyncMock(return_value={"/dev/sda": "tank"})
+    mgr = MetricsManager(zfs=zfs)
+    with patch("nazman.managers.metrics_manager.read_disk_temperature",
+               new=AsyncMock(return_value=35)):
+        await mgr.collect_temperatures()
+    assert mgr.latest_temperatures() == {"sda": 35}
+
+    zfs.get_pool_members = AsyncMock(return_value={})
+    with patch("nazman.managers.metrics_manager.read_disk_temperature",
+               new=AsyncMock(return_value=36)):
+        temps = await mgr.collect_temperatures()
+    assert temps == {}
+    assert mgr.latest_temperatures() == {}
+
+
+@pytest.mark.asyncio
+async def test_temperature_loop_starts_with_manager():
+    mgr = MetricsManager()
+    mgr._temp_interval = 0.01
+    await mgr.start()
+    try:
+        assert mgr._temp_task is not None
+    finally:
+        await mgr.stop()
+    assert mgr._temp_task is None

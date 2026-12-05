@@ -122,3 +122,77 @@ function drawMultiline(canvasId, seriesList, colors, opts) {
         ctx.stroke();
     });
 }
+
+// Draw multiple series on an autoscaled y-axis with labelled gridlines
+// (used for temperatures, where values are not percentages).
+// opts: {unit} suffix appended to y-axis labels (default '°').
+function drawAutoscaleLines(canvasId, seriesList, colors, opts) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = rect.width || canvas.parentElement.clientWidth || 260;
+    const h = rect.height || 80;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    const drawn = seriesList.filter(s => s.data && s.data.length >= 2);
+    if (!drawn.length) return;
+
+    const unit = (opts && opts.unit) || '°';
+    const padLeft = 34;
+    const plotW = w - padLeft;
+
+    let min = Infinity;
+    let max = -Infinity;
+    drawn.forEach(s => s.data.forEach(v => {
+        if (v < min) min = v;
+        if (v > max) max = v;
+    }));
+    if (min === max) { min -= 5; max += 5; }
+    const pad = (max - min) * 0.1;
+    min -= pad;
+    max += pad;
+
+    ctx.font = '10px sans-serif';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    const ticks = 4;
+    for (let i = 0; i <= ticks; i++) {
+        const y = h - (i / ticks) * h;
+        ctx.strokeStyle = 'rgba(0,0,0,0.08)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(padLeft, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(0,0,0,0.45)';
+        ctx.fillText(Math.round(min + (max - min) * (i / ticks)) + unit, padLeft - 4, y);
+    }
+
+    let maxPointCount = 2;
+    drawn.forEach(s => { maxPointCount = Math.max(maxPointCount, s.data.length); });
+    const step = plotW / (maxPointCount - 1);
+
+    drawn.forEach((s, idx) => {
+        const data = s.data;
+        ctx.beginPath();
+        // Align points to the right edge so short live series don't sit at left.
+        const offset = maxPointCount - data.length;
+        for (let i = 0; i < data.length; i++) {
+            const x = padLeft + (i + offset) * step;
+            const y = h - ((data[i] - min) / (max - min)) * h;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = colors[idx];
+        ctx.lineWidth = 2;
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+    });
+}
