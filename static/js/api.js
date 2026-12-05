@@ -94,6 +94,10 @@ class NasManAPI {
         return this.request('GET', '/api/disks/');
     }
 
+    async getDiskWatch() {
+        return this.request('GET', '/api/disks/watch');
+    }
+
     async getDisk(id) {
         return this.request('GET', `/api/disks/${id}`);
     }

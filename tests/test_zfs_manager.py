@@ -49,7 +49,7 @@ async def test_get_pool_members_parses_partitioned_by_id_vdevs():
     async def fake_run_zpool(*args, **kwargs):
         return (status_json, "", 0)
 
-    with patch("nazman.managers.zfs_manager.run_zpool", side_effect=fake_run_zpool):
+    with patch("nazman.utils.zfs_query.run_zpool", side_effect=fake_run_zpool):
         members = await zfs_manager.get_pool_members()
 
     assert members == {
@@ -76,7 +76,7 @@ async def test_get_pool_members_includes_special_log_cache_vdevs():
     async def fake_run_zpool(*args, **kwargs):
         return (status_json, "", 0)
 
-    with patch("nazman.managers.zfs_manager.run_zpool", side_effect=fake_run_zpool):
+    with patch("nazman.utils.zfs_query.run_zpool", side_effect=fake_run_zpool):
         members = await zfs_manager.get_pool_members()
 
     assert members == {

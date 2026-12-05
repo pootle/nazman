@@ -149,6 +149,37 @@ function formatDate(dateString) {
     return date ? date.toLocaleString() : String(dateString);
 }
 
+// Backup-disk watcher events (removed / returned / replaced / ...)
+const DISK_EVENT_TEXT = {
+    removed: 'was removed',
+    returned: 'was reconnected',
+    replaced: 'was replaced by a different disk',
+    changed: 'has a different filesystem than declared',
+    restored: 'was reconnected (declared volume)',
+};
+
+function renderDiskEvents(el, events, limit, title) {
+    if (!el) return;
+    const list = (events || []).slice(0, limit || 10);
+    if (!list.length) {
+        el.innerHTML = '';
+        el.style.display = 'none';
+        return;
+    }
+    el.style.display = '';
+    const heading = title === null ? '' :
+        `<div class="disk-events-title"><i class="fas fa-clock-rotate-left"></i> ${title || 'Recent backup disk events'}</div>`;
+    el.innerHTML = heading + list.map(ev => {
+        const when = ev.at ? formatDate(ev.at) : '';
+        const detail = ev.detail ? ` — ${escapeHtml(ev.detail)}` : '';
+        const text = DISK_EVENT_TEXT[ev.kind] || ev.kind;
+        return `<div class="disk-event disk-event-${escapeHtml(ev.kind)}">` +
+            `<strong>${escapeHtml(ev.label || 'disk #' + ev.backup_disk_id)}</strong> ${text}${detail}` +
+            (when ? ` <span class="text-muted">${when}</span>` : '') +
+            `</div>`;
+    }).join('');
+}
+
 // Create loading element
 function createLoading() {
     return '<p class="loading"><i class="fas fa-spinner fa-spin"></i> Loading...</p>';

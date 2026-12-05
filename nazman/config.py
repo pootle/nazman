@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     metrics_log_retention_days: int = 30
     metrics_log_path: str = "/var/lib/nazman/metrics.db"
 
+    # Disk power management
+    disk_spindown_minutes: int = 10  # idle standby timer for rotational non-pool disks; 0 disables
+
     # Command log
     command_log_size: int = 25
     command_log_path: str = "/var/lib/nazman/command_log.db"

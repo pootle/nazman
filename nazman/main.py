@@ -49,6 +49,9 @@ async def lifespan(app: FastAPI):
     # Start the alert poller (no-op while alerting is disabled).
     await container.alerts.start()
 
+    # Start the disk watcher (backup-disk transitions + idle spin-down).
+    await container.watch.start()
+
     # Initialise + prune the persistent command log store.
     from .utils.command_log_store import command_log_store
     command_log_store.connect()
@@ -64,6 +67,7 @@ async def lifespan(app: FastAPI):
     await container.scheduler.stop()
     await container.metrics.stop()
     await container.alerts.stop()
+    await container.watch.stop()
     container.metrics_store.close()
 
     from .utils.command_log_store import command_log_store

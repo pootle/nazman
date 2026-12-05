@@ -27,6 +27,7 @@
             <button class="btn btn-primary" style="margin-top:12px;" onclick="openDeclareDisk()">
                 <i class="fas fa-plus"></i> Declare New Backup Disk
             </button>
+            <div id="backup-disk-events" style="display:none"></div>
         </div>
     </div>
 
@@ -297,7 +298,19 @@ async function loadBackupDisks() {
         return;
     }
     renderBackupDisks();
+    loadBackupDiskEvents();
     scheduleDisksPoll();
+}
+
+async function loadBackupDiskEvents() {
+    const el = document.getElementById('backup-disk-events');
+    if (!el) return;
+    try {
+        const w = await api.getDiskWatch();
+        renderDiskEvents(el, w.events, 10, 'Recent backup disk events');
+    } catch (e) {
+        el.style.display = 'none';
+    }
 }
 
 const BACKUP_STATUS_LABELS = {

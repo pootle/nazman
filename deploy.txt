@@ -25,6 +25,7 @@ nazman/managers/metrics_manager.py
 nazman/managers/metrics_store.py
 nazman/managers/smb_manager.py
 nazman/managers/alert_manager.py
+nazman/managers/disk_watch_manager.py
 nazman/services/__init__.py
 nazman/services/backup_group_service.py
 nazman/services/destruction.py

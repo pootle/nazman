@@ -6,10 +6,11 @@ from pydantic import BaseModel
 from ..database import get_db
 from ..auth import get_current_user
 from ..managers.disk_manager import DiskManager
+from ..managers.disk_watch_manager import DiskWatchManager
 from ..models.disk import Disk
 from ..services.disk_view import DiskViewService
 from ..utils.exceptions import DiskError, NotFoundError
-from ..wiring import get_disk_manager, get_disk_view_service
+from ..wiring import get_disk_manager, get_disk_view_service, get_disk_watch
 
 router = APIRouter(prefix="/api/disks", tags=["disks"], dependencies=[Depends(get_current_user)])
 
@@ -34,6 +35,7 @@ class DiskResponse(BaseModel):
     pools: List[str] = []
     backup_state: Optional[str] = None
     zfs_errors: Optional[dict] = None
+    power: Optional[dict] = None
 
     model_config = {"from_attributes": True}
 
@@ -60,6 +62,7 @@ class DiskResponse(BaseModel):
             pools=view.get("pools") or [],
             backup_state=view["backup_state"],
             zfs_errors=view["zfs_errors"],
+            power=view.get("power"),
         )
 
     @classmethod
@@ -128,6 +131,15 @@ async def list_disks(
     """List all discovered disks."""
     views = await disk_view.list_disks(db)
     return [DiskResponse.from_view(v) for v in views]
+
+
+@router.get("/watch")
+async def disk_watch(
+    watch: DiskWatchManager = Depends(get_disk_watch),
+):
+    """Snapshot of the disk watcher: backup-disk transition events and the
+    spin-down configuration/state per disk (empty until the first tick)."""
+    return {"events": watch.recent_events(), "spindown": watch.power_report()}
 
 
 @router.get("/{disk_id}", response_model=DiskResponse)

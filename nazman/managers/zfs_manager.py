@@ -216,16 +216,7 @@ class ZfsManager:
     @staticmethod
     def _iter_vdev_disks(vdev: Dict[str, Any]):
         """Yield (leaf, path, name) for every leaf disk entry in a vdev tree."""
-        kind = vdev.get("type") or vdev.get("vdev_type")
-        if kind == "disk":
-            yield vdev, vdev.get("path"), vdev.get("name")
-        children = vdev.get("vdevs", {})
-        if isinstance(children, dict):
-            for child in children.values():
-                yield from ZfsManager._iter_vdev_disks(child)
-        elif isinstance(children, list):
-            for child in children:
-                yield from ZfsManager._iter_vdev_disks(child)
+        yield from zfs_query.iter_vdev_disks(vdev)
 
     @staticmethod
     def _disk_identity_keys(by_id: Optional[str]) -> List[str]:
@@ -242,33 +233,10 @@ class ZfsManager:
     async def get_pool_members(self) -> Dict[str, str]:
         """Map every leaf device used by imported pools to its pool name.
 
-        Keys are the device paths reported by ``zpool status -j`` (stable
-        by-id whole-disk paths or ``-partN`` partition paths), so partitioned
-        pool members are matched exactly rather than via whole-disk identity.
-        Special/log/cache leaves live under separate top-level keys in the
-        status JSON and are included too.
+        Delegates to :func:`zfs_query.pool_member_paths` so the disk watcher
+        and other non-manager callers share the exact same parse.
         """
-        members: Dict[str, str] = {}
-        try:
-            stdout, _, rc = await run_zpool("status", "-j", check=False, op="read")
-            if rc != 0:
-                return members
-            data = json.loads(stdout)
-            pools = data.get("pools", {})
-            if not isinstance(pools, dict):
-                return members
-            for pool_name, pool_data in pools.items():
-                trees = [pool_data.get("vdevs", {})]
-                trees.extend(pool_data.get(key, {}) for key in ("special", "log", "cache"))
-                for tree in trees:
-                    if not isinstance(tree, dict):
-                        continue
-                    for vdev in tree.values():
-                        for leaf, path, name in self._iter_vdev_disks(vdev):
-                            members.setdefault(path or name, pool_name)
-            return members
-        except Exception:
-            return {}
+        return await zfs_query.pool_member_paths()
 
     async def get_members_and_errors(self) -> Tuple[Dict[str, str], Dict[str, Dict[str, Any]]]:
         """Pool member map + per-leaf error counters from a single ``zpool status -j``.

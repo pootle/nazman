@@ -2,6 +2,7 @@ import pytest
 from unittest.mock import patch, AsyncMock
 import json
 from contextlib import ExitStack, contextmanager
+from nazman import wiring
 from nazman.models.disk import Disk
 from nazman.models.backup_zfs import BackupDisk
 from nazman.utils.devices import refresh_device_map, clear_device_map
@@ -89,6 +90,39 @@ async def test_list_disks_with_data(client, db_session):
         assert data[0]["partition_count"] == 3
         assert data[0]["free_percent"] == 25
         assert data[0]["role"] == "unused"
+
+
+@pytest.mark.asyncio
+async def test_disk_watch_endpoint(client):
+    response = client.get("/api/disks/watch")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["events"] == []
+    assert data["spindown"]["enabled"] is True
+    assert data["spindown"]["minutes"] == 10
+    assert data["spindown"]["disks"] == {}
+
+
+@pytest.mark.asyncio
+async def test_list_disks_includes_watch_power(client, db_session):
+    disk = _mk_disk()
+    db_session.add(disk)
+    db_session.commit()
+    _present()
+    watch = wiring.get_container().watch
+    watch._power["sda"] = {
+        "rotational": True, "eligible": True, "reason": None,
+        "minutes": 10, "applied": True, "error": None,
+    }
+    try:
+        with mocked_disk_views(), \
+             patch("nazman.managers.disk_manager.DiskManager.sync_disks_to_database",
+                   new_callable=AsyncMock, return_value=[disk]):
+            response = client.get("/api/disks/")
+            assert response.status_code == 200
+            assert response.json()[0]["power"] == watch._power["sda"]
+    finally:
+        watch._power.clear()
 
 
 @pytest.mark.asyncio

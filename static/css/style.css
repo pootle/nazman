@@ -406,6 +406,17 @@ body {
 .badge-role-unused { background-color: #95a5a6; color: white; }
 .badge-role-dead { background-color: #c0392b; color: white; }
 .badge-role-removed { background-color: #7f8c8d; color: white; }
+.badge-spindown { background-color: #16a085; color: white; }
+
+/* Disk watcher event feed (Backup + Disks pages) */
+.disk-events {
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-color);
+}
+.disk-events-title { font-weight: 600; margin-bottom: 6px; }
+.disk-event { padding: 3px 0; font-size: 0.92em; }
+.disk-event .text-muted { font-size: 0.85em; margin-left: 6px; }
 
 /* Backup disk probe state (free column on the disks page) */
 .badge-state-mounted { background-color: #27ae60; color: white; }

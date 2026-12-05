@@ -18,6 +18,7 @@
             </div>
         </div>
         <div class="card-body">
+            <div id="disk-watch-events" style="display:none"></div>
             <div id="disks-table">
                 <p class="loading">Loading disks...</p>
             </div>
@@ -70,6 +71,18 @@ async function loadDisksPage() {
     } catch (error) {
         console.error('Failed to load disks:', error);
     }
+    loadDiskWatchBanner();
+}
+
+async function loadDiskWatchBanner() {
+    const el = document.getElementById('disk-watch-events');
+    if (!el) return;
+    try {
+        const w = await api.getDiskWatch();
+        renderDiskEvents(el, w.events, 3, 'Recent backup disk events');
+    } catch (e) {
+        el.style.display = 'none';
+    }
 }
 
 function refreshDisks() {
@@ -98,6 +111,7 @@ function renderDisks() {
                     <th>Health</th>
                     <th>Parts</th>
                     <th>Free</th>
+                    <th>Power</th>
                     <th>Role</th>
                     <th>Actions</th>
                 </tr>
@@ -141,6 +155,7 @@ function diskRow(disk) {
             <td>${healthCell(disk)}</td>
             <td>${present ? (disk.partition_count || 0) : '—'}</td>
             <td>${freeSpaceCell(disk)}</td>
+            <td>${powerCell(disk)}</td>
             <td>${roleBadge(disk)}</td>
             <td>${actionButtons(disk)}</td>
         </tr>`;
@@ -160,6 +175,24 @@ function freeSpaceCell(disk) {
             </div>
             <small class="text-muted" title="Space not allocated to any partition">${pct}% free</small>
         </div>`;
+}
+
+function powerCell(disk) {
+    const p = disk.power;
+    if (!p || !p.rotational) return '<span class="text-muted" title="Not a rotational disk — nothing to spin down">—</span>';
+    if (!p.eligible) {
+        if (p.reason === 'pool') {
+            return '<span class="badge badge-muted" title="Pool member — excluded from spin-down (ZFS I/O must never wait on a wake-up)">pool</span>';
+        }
+        return '<span class="text-muted">—</span>';
+    }
+    if (p.applied) {
+        return `<span class="badge badge-spindown" title="Standby timer set — spins down after ${p.minutes} minute(s) of idleness">${p.minutes} min idle</span>`;
+    }
+    if (p.error) {
+        return `<span class="badge badge-removed" title="${escapeHtml(p.error)}">no timer</span>`;
+    }
+    return '<span class="text-muted" title="Waiting for the disk watcher's next tick">…</span>';
 }
 
 function roleBadge(disk) {
