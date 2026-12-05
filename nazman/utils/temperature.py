@@ -34,17 +34,23 @@ def parse_smart_temperature(data: dict) -> Optional[int]:
 
 
 async def read_disk_temperature(device_path: str) -> Optional[int]:
-    """Return the current temperature (°C) of ``device_path``, or None."""
+    """Return the current temperature (°C) of ``device_path``, or None.
+
+    smartctl exits non-zero while still printing a full report when the
+    SMART self-assessment fails or a check warns, so the report is parsed
+    regardless of the exit code (a struggling disk is exactly when its
+    temperature matters).  Only a missing/unusable report yields None.
+    """
     try:
         validate_device_path(device_path)
-        stdout, _, rc = await run_command(
+        stdout, _, _ = await run_command(
             ["smartctl", "-a", "-j", device_path],
             timeout=30,
             check=False,
             op="read",
             category="smartctl",
         )
-        if rc != 0 or not stdout:
+        if not stdout:
             return None
         data = json.loads(stdout)
     except Exception:

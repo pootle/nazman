@@ -245,6 +245,8 @@ class ZfsManager:
         Keys are the device paths reported by ``zpool status -j`` (stable
         by-id whole-disk paths or ``-partN`` partition paths), so partitioned
         pool members are matched exactly rather than via whole-disk identity.
+        Special/log/cache leaves live under separate top-level keys in the
+        status JSON and are included too.
         """
         members: Dict[str, str] = {}
         try:
@@ -256,10 +258,14 @@ class ZfsManager:
             if not isinstance(pools, dict):
                 return members
             for pool_name, pool_data in pools.items():
-                vdevs = pool_data.get("vdevs", {})
-                for vdev in vdevs.values():
-                    for leaf, path, name in self._iter_vdev_disks(vdev):
-                        members.setdefault(path or name, pool_name)
+                trees = [pool_data.get("vdevs", {})]
+                trees.extend(pool_data.get(key, {}) for key in ("special", "log", "cache"))
+                for tree in trees:
+                    if not isinstance(tree, dict):
+                        continue
+                    for vdev in tree.values():
+                        for leaf, path, name in self._iter_vdev_disks(vdev):
+                            members.setdefault(path or name, pool_name)
             return members
         except Exception:
             return {}

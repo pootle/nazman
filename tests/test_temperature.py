@@ -59,6 +59,18 @@ async def test_read_disk_temperature_failure_returns_none():
 
 
 @pytest.mark.asyncio
+async def test_read_disk_temperature_parses_report_despite_nonzero_rc():
+    """smartctl exits non-zero with a full report when SMART health fails."""
+    report = json.dumps({
+        "smart_status": {"passed": False},
+        "ata_smart_attributes": {"table": [{"name": "Temperature_Celsius", "value": 51}]},
+    })
+    with patch("nazman.utils.temperature.run_command",
+               new=AsyncMock(return_value=(report, "", 4))):
+        assert await read_disk_temperature("/dev/sda") == 51
+
+
+@pytest.mark.asyncio
 async def test_read_disk_temperature_invalid_json_returns_none():
     with patch("nazman.utils.temperature.run_command",
                new=AsyncMock(return_value=("not json", "", 0))):
