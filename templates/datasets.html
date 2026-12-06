@@ -9,9 +9,15 @@
     <div class="card">
         <div class="card-header">
             <h2><i class="fas fa-folder-open"></i> ZFS Datasets</h2>
-            <button class="btn btn-primary" onclick="showCreateDatasetModal()">
-                <i class="fas fa-plus"></i> Create Dataset
-            </button>
+            <div style="display:flex;gap:8px;align-items:center">
+                <button class="btn btn-secondary" onclick="showDatasetColumnsModal()"
+                    title="Choose which columns the table displays">
+                    <i class="fas fa-cog"></i>
+                </button>
+                <button class="btn btn-primary" onclick="showCreateDatasetModal()">
+                    <i class="fas fa-plus"></i> Create Dataset
+                </button>
+            </div>
         </div>
         <div class="card-body">
             <div id="datasets-list" class="datasets-table">
@@ -48,6 +54,26 @@
                         View Snapshots
                     </button>
                 </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Dataset Columns Modal -->
+<div id="dataset-columns-modal" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width:420px">
+        <div class="modal-header">
+            <h3>Displayed Columns</h3>
+            <button class="close" onclick="hideDatasetColumnsModal()">&times;</button>
+        </div>
+        <div class="modal-body">
+            <p class="text-muted">Choose which columns the datasets table shows. Name and
+                Actions are always displayed; settings are stored in this browser.</p>
+            <div id="dataset-columns-list"></div>
+            <div class="modal-actions">
+                <button class="btn btn-secondary" onclick="setAllDatasetColumns(true)">Show all</button>
+                <button class="btn btn-secondary" onclick="resetDatasetColumns()">Reset to defaults</button>
+                <button class="btn btn-primary" onclick="hideDatasetColumnsModal()">Done</button>
             </div>
         </div>
     </div>
@@ -269,6 +295,118 @@ async function loadPools() {
     }
 }
 
+// ── Configurable columns ─────────────────────────────────────
+
+const DATASET_COLUMNS_KEY = 'nazman_dataset_columns';
+const DATASET_COLUMNS = [
+    { key: 'name', label: 'Name', fixed: true,
+      render: d => escapeHtml(d.name) },
+    { key: 'pool', label: 'Pool', default: true,
+      render: d => escapeHtml((d.name || '').split('/')[0]) },
+    { key: 'used', label: 'Used', default: true,
+      title: 'Space used by the dataset, its snapshots and children',
+      render: d => escapeHtml(d.used || '-') },
+    { key: 'available', label: 'Available', default: false,
+      title: 'Space available to the dataset',
+      render: d => escapeHtml(d.available || '-') },
+    { key: 'referenced', label: 'Referenced', default: false,
+      title: 'Space referenced by the dataset itself',
+      render: d => escapeHtml(d.referenced || '-') },
+    { key: 'compression', label: 'Compression', default: true,
+      render: d => escapeHtml(d.compression || '-') },
+    { key: 'atime', label: 'Atime', default: true,
+      render: d => escapeHtml(d.atime || '-') },
+    { key: 'sync', label: 'Sync', default: true,
+      render: d => escapeHtml(d.sync_mode || '-') },
+    { key: 'recordsize', label: 'Record Size', default: true,
+      render: d => escapeHtml(d.recordsize || '-') },
+    { key: 'canmount', label: 'CanMount', default: true,
+      render: d => escapeHtml(d.canmount || '-') },
+    { key: 'readonly', label: 'Read Only', default: true,
+      render: d => escapeHtml(d.readonly || '-') },
+    { key: 'special', label: 'Special Blocks', default: true,
+      render: d => escapeHtml(d.special_small_blocks || '0') },
+    { key: 'actions', label: 'Actions', fixed: true, render: d => `
+        <button class="btn btn-sm btn-secondary" onclick="Details.dataset('${escapeHtml(d.name)}')" title="View dataset details">
+            <i class="fas fa-info-circle"></i>
+        </button>
+        <button class="btn btn-sm btn-secondary" onclick="editDataset('${escapeHtml(d.name)}')">
+            <i class="fas fa-edit"></i>
+        </button>
+        <button class="btn btn-sm btn-danger" onclick="destroyDataset('${escapeHtml(d.name)}')">
+            <i class="fas fa-trash"></i>
+        </button>` },
+];
+
+function defaultDatasetColumnState() {
+    const state = {};
+    for (const col of DATASET_COLUMNS) {
+        if (!col.fixed) state[col.key] = col.default !== false;
+    }
+    return state;
+}
+
+function loadDatasetColumnState() {
+    const state = defaultDatasetColumnState();
+    try {
+        const raw = JSON.parse(localStorage.getItem(DATASET_COLUMNS_KEY) || 'null');
+        if (raw && typeof raw === 'object') {
+            for (const key of Object.keys(state)) {
+                if (raw[key] !== undefined) state[key] = !!raw[key];
+            }
+        }
+    } catch (e) { /* corrupted state: fall back to defaults */ }
+    return state;
+}
+
+let datasetColumnState = loadDatasetColumnState();
+
+function persistDatasetColumnState() {
+    try {
+        localStorage.setItem(DATASET_COLUMNS_KEY, JSON.stringify(datasetColumnState));
+    } catch (e) { /* storage full/blocked: preference stays session-only */ }
+}
+
+function visibleDatasetColumns() {
+    return DATASET_COLUMNS.filter(c => c.fixed || datasetColumnState[c.key] !== false);
+}
+
+function showDatasetColumnsModal() {
+    const list = document.getElementById('dataset-columns-list');
+    list.innerHTML = DATASET_COLUMNS.filter(c => !c.fixed).map(c => `
+        <label ${c.title ? `title="${escapeHtml(c.title)}"` : ''}
+            style="display:flex;gap:8px;align-items:center;padding:5px 0">
+            <input type="checkbox" ${datasetColumnState[c.key] !== false ? 'checked' : ''}
+                onchange="toggleDatasetColumn('${c.key}', this.checked)">
+            <span>${c.label}</span>
+        </label>`).join('');
+    showModal('dataset-columns-modal');
+}
+
+function hideDatasetColumnsModal() {
+    hideModal('dataset-columns-modal');
+}
+
+function toggleDatasetColumn(key, visible) {
+    datasetColumnState[key] = visible;
+    persistDatasetColumnState();
+    renderDatasets();
+}
+
+function setAllDatasetColumns(visible) {
+    for (const key of Object.keys(datasetColumnState)) datasetColumnState[key] = visible;
+    persistDatasetColumnState();
+    renderDatasets();
+    showDatasetColumnsModal();
+}
+
+function resetDatasetColumns() {
+    datasetColumnState = defaultDatasetColumnState();
+    persistDatasetColumnState();
+    renderDatasets();
+    showDatasetColumnsModal();
+}
+
 function renderDatasets() {
     const container = document.getElementById('datasets-list');
     
@@ -277,46 +415,15 @@ function renderDatasets() {
         return;
     }
     
+    const cols = visibleDatasetColumns();
     container.innerHTML = `
         <table class="data-table">
             <thead>
-                <tr>
-                    <th>Name</th>
-                    <th>Pool</th>
-                    <th>Compression</th>
-                    <th>Atime</th>
-                    <th>Sync</th>
-                    <th>Record Size</th>
-                    <th>CanMount</th>
-                    <th>Read Only</th>
-                    <th>Special Blocks</th>
-                    <th>Actions</th>
-                </tr>
+                <tr>${cols.map(c => `<th${c.title ? ` title="${escapeHtml(c.title)}"` : ''}>${c.label}</th>`).join('')}</tr>
             </thead>
             <tbody>
-                ${datasets.map(dataset => `
-                    <tr>
-                        <td>${dataset.name}</td>
-                        <td>${dataset.name.split('/')[0]}</td>
-                        <td>${dataset.compression}</td>
-                        <td>${dataset.atime || '-'}</td>
-                        <td>${dataset.sync_mode}</td>
-                        <td>${dataset.recordsize}</td>
-                        <td>${dataset.canmount || '-'}</td>
-                        <td>${dataset.readonly || '-'}</td>
-                        <td>${dataset.special_small_blocks || '0'}</td>
-                        <td>
-                            <button class="btn btn-sm btn-secondary" onclick="Details.dataset('${escapeHtml(dataset.name)}')" title="View dataset details">
-                                <i class="fas fa-info-circle"></i>
-                            </button>
-                            <button class="btn btn-sm btn-secondary" onclick="editDataset('${escapeHtml(dataset.name)}')">
-                                <i class="fas fa-edit"></i>
-                            </button>
-                            <button class="btn btn-sm btn-danger" onclick="destroyDataset('${escapeHtml(dataset.name)}')">
-                                <i class="fas fa-trash"></i>
-                            </button>
-                        </td>
-                    </tr>
+                ${datasets.map(d => `
+                    <tr>${cols.map(c => `<td>${c.render(d)}</td>`).join('')}</tr>
                 `).join('')}
             </tbody>
         </table>
