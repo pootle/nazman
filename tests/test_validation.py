@@ -2,6 +2,7 @@ import pytest
 from nazman.utils.validation import (
     validate_pool_name,
     validate_dataset_name,
+    validate_dataset_component,
     validate_snapshot_name,
     validate_snapshot_component,
     validate_device_path,
@@ -137,6 +138,32 @@ class TestValidateIpCidr:
     def test_invalid_prefix(self):
         with pytest.raises(ValidationError, match="Invalid CIDR prefix"):
             validate_ip_cidr("192.168.1.0/33")
+
+    def test_wildcard(self):
+        assert validate_ip_cidr("*") == "*"
+
+
+class TestValidateDatasetComponent:
+    def test_valid_components(self):
+        assert validate_dataset_component("alice") == "alice"
+        assert validate_dataset_component("My-Laptop_1") == "my-laptop_1"
+        assert validate_dataset_component("pc.old") == "pc.old"
+
+    def test_empty_component(self):
+        with pytest.raises(ValidationError, match="cannot be empty"):
+            validate_dataset_component("")
+
+    def test_too_long(self):
+        with pytest.raises(ValidationError, match="too long"):
+            validate_dataset_component("a" * 129)
+
+    def test_rejects_slash(self):
+        with pytest.raises(ValidationError, match="only contain"):
+            validate_dataset_component("alice/laptop")
+
+    def test_rejects_invalid_characters(self):
+        with pytest.raises(ValidationError, match="only contain"):
+            validate_dataset_component("not valid!")
 
 
 class TestValidateSizeString:

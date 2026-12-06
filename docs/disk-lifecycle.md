@@ -76,5 +76,5 @@ mid-wipe simply still holds its data — run the wipe again to finish it.
 ## Taking a tested disk into service
 
 After a **passed** test, the disk is ready for its new role: declare it as a
-backup disk (see [Set Up Backups](backup)) or partition it for use. Its test
+backup disk (see [Set Up NAS Backups](backup)) or partition it for use. Its test
 result and lifecycle-used percentage stay on the record in the details panel.

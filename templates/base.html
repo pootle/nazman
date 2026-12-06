@@ -67,13 +67,19 @@
                 <li class="nav-item">
                     <a href="/backup" class="nav-link {% if request.url.path == '/backup' %}active{% endif %}">
                         <i class="fas fa-save"></i>
-                        <span>Backup</span>
+                        <span>NAS Backup</span>
+                    </a>
+                </li>
+                <li class="nav-item">
+                    <a href="/pc-backups" class="nav-link {% if request.url.path == '/pc-backups' %}active{% endif %}">
+                        <i class="fas fa-laptop"></i>
+                        <span>PC Backups</span>
                     </a>
                 </li>
                 <li class="nav-item">
                     <a href="/restore" class="nav-link {% if request.url.path == '/restore' %}active{% endif %}">
                         <i class="fas fa-rotate-left"></i>
-                        <span>Restore</span>
+                        <span>NAS Restore</span>
                     </a>
                 </li>
                 <li class="nav-item">
@@ -188,7 +194,7 @@
     </div>
 
     <script src="/static/js/charts.js?v=4"></script>
-    <script src="/static/js/api.js?v=9"></script>
+    <script src="/static/js/api.js?v=10"></script>
     <script src="/static/js/components.js?v=8"></script>
     <script src="/static/js/app.js?v=7"></script>
     <script src="/static/js/details.js?v=3"></script>

@@ -45,6 +45,28 @@ def validate_dataset_name(name: str) -> str:
     return name.lower()
 
 
+def validate_dataset_component(name: str) -> str:
+    """Validate a single ZFS dataset name segment (no slashes or colons).
+
+    Used for user-supplied labels that become part of a dataset name — e.g. the
+    user and PC label under a parent PC-backup dataset. Lower-cased to match
+    :func:`validate_dataset_name`.
+    """
+    if not name:
+        raise ValidationError("Dataset name component cannot be empty")
+
+    if len(name) > 128:
+        raise ValidationError("Dataset name component too long (max 128 characters)")
+
+    if not re.match(r'^[a-zA-Z0-9._-]+$', name):
+        raise ValidationError(
+            "Dataset name component can only contain letters, numbers, hyphens, "
+            "underscores, and periods"
+        )
+
+    return name.lower()
+
+
 def validate_snapshot_component(name: str) -> str:
     """Validate the part of a snapshot name after the '@'."""
     if not name:
@@ -91,10 +113,17 @@ def validate_device_path(path: str) -> str:
 
 
 def validate_ip_cidr(cidr: str) -> str:
-    """Validate IP CIDR notation (e.g., 192.168.1.0/24)."""
+    """Validate IP CIDR notation (e.g., 192.168.1.0/24) or the ``*`` wildcard.
+
+    ``*`` is the NFS "any host" wildcard documented on the NFS page; PC backup
+    exports use it so a DHCP address change never breaks a backup.
+    """
     if not cidr:
         raise ValidationError("CIDR cannot be empty")
     
+    if cidr == "*":
+        return cidr
+
     # Support both IP and CIDR formats
     pattern = r'^(\d{1,3}\.){3}\d{1,3}(/\d{1,2})?$'
     if not re.match(pattern, cidr):

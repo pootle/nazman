@@ -29,7 +29,7 @@ dropdown (defaults to **All Datasets**) and **Refresh**.
 ## Recurring snapshots
 
 The **Full cron** and **Incr cron** fields on a backup group's card on the
-[Backup](backup) page create snapshots automatically as part of each backup
+[NAS Backup](backup) page create snapshots automatically as part of each backup
 session for every dataset in that group. There is no
 separate "scheduled snapshots" screen — schedule recurring point-in-time
 snapshots there, or via `cron` at the shell.
@@ -39,4 +39,4 @@ snapshots there, or via `cron` at the shell.
 > failure. A disk that dies takes its snapshots with it. For protection against
 > disk loss you need [backups](backup) on a separate disk.
 
-Next: [Set Up Backups](backup)
+Next: [Set Up NAS Backups](backup)

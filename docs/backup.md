@@ -1,4 +1,4 @@
-# Set Up Backups
+# Set Up NAS Backups
 
 NAZMan protects you at two levels, both stored on your **external backup
 disks**:
@@ -6,8 +6,9 @@ disks**:
 1. **Configuration backup** — a bundle of the app's database and host config.
 2. **Data backup** — full and incremental streams of your datasets.
 
-Backups live on the **Backup** page; recovery lives on the separate
-[Restore](restore) page.
+Backups live on the **NAS Backup** page; recovery lives on the separate
+[NAS Restore](restore) page. Backups of files *from a PC* are a separate
+feature — see [Set Up PC Backups](pc-backup).
 
 ## How data backup is organised
 
@@ -59,7 +60,7 @@ are pruned to a retention count (`backup_config_retention`, default 5) per
 volume.
 
 > **Info:** Restoring a configuration bundle overwrites the running
-> configuration. It is done from the [Restore](restore) page.
+> configuration. It is done from the [NAS Restore](restore) page.
 
 ## 2. Declare a backup disk
 
@@ -254,4 +255,4 @@ described above.
 The **Restore** page's backup-sets menu marks the disk(s) holding the newest
 backup of each group with a **latest** badge.
 
-Next: [Restore & Rebuild](restore)
+Next: [NAS Restore & Rebuild](restore)

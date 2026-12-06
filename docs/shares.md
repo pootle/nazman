@@ -73,4 +73,4 @@ Click **Save Share** and confirm. The share appears with its **Path**,
 ## Next
 
 With shares working, protect the data — [Snapshots](snapshots) come next, then
-[Set Up Backups](backup).
+[Set Up NAS Backups](backup).

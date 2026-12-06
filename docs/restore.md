@@ -1,6 +1,6 @@
-# Restore & Rebuild
+# NAS Restore & Rebuild
 
-The **Restore** page recovers data and configuration from your backup disks.
+The **NAS Restore** page recovers data and configuration from your backup disks.
 It has three parts: configuration restore, single-dataset restore, and a
 step-by-step **Rebuild This System** wizard for new hardware or a fresh
 install.
@@ -10,7 +10,7 @@ install.
 The **Restore Configuration** card lists every configuration bundle found
 across your backup volumes. Pick the bundle you want and click **Restore**
 (twice) — this overwrites the NAZMan database and host configuration. See
-[Set Up Backups](backup) for what a bundle contains.
+[Set Up NAS Backups](backup) for what a bundle contains.
 
 ## 2. Restore a dataset
 

@@ -27,6 +27,7 @@ from .managers.metrics_store import MetricsStore
 from .managers.alert_manager import AlertManager
 from .models.scheduler import TaskType
 from .services.backup_group_service import BackupGroupService
+from .services.pc_backup_service import PcBackupService
 from .services.destruction import DestructionService
 from .services.disk_view import DiskViewService
 from .services.system_restore import SystemRestoreService
@@ -55,6 +56,7 @@ class Container:
     disk_jobs: DiskJobManager
     system_restore: SystemRestoreService
     backup_groups: BackupGroupService
+    pc_backups: PcBackupService
     task_status: TaskStatusService
 
 
@@ -84,6 +86,7 @@ def build_container() -> Container:
     backup_groups = BackupGroupService(
         zfs_backup=zfs_backup, backup=backup, scheduler=scheduler, alerter=alerts,
     )
+    pc_backups = PcBackupService(zfs=zfs, nfs=nfs, snapshot=snapshot)
     task_status = TaskStatusService(
         backup_groups=backup_groups, system_restore=system_restore, scheduler=scheduler,
         disk_jobs=disk_jobs,
@@ -109,6 +112,7 @@ def build_container() -> Container:
         disk_jobs=disk_jobs,
         system_restore=system_restore,
         backup_groups=backup_groups,
+        pc_backups=pc_backups,
         task_status=task_status,
     )
 
@@ -214,6 +218,10 @@ def get_system_restore_service() -> SystemRestoreService:
 
 def get_backup_group_service() -> BackupGroupService:
     return get_container().backup_groups
+
+
+def get_pc_backup_service() -> PcBackupService:
+    return get_container().pc_backups
 
 
 def get_task_status_service() -> TaskStatusService:

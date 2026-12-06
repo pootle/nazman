@@ -243,6 +243,24 @@ class NasManAPI {
         return this.request('POST', '/api/nfs/install');
     }
 
+    // PC backups
+    async getPcBackups() {
+        return this.request('GET', '/api/pc-backups');
+    }
+
+    async createPcBackup(data) {
+        return this.request('POST', '/api/pc-backups', data);
+    }
+
+    async updatePcBackup(id, data) {
+        return this.request('PATCH', `/api/pc-backups/${id}`, data);
+    }
+
+    async deletePcBackup(id, destroyDataset = false) {
+        const qs = destroyDataset ? '?destroy_dataset=true' : '';
+        return this.request('DELETE', `/api/pc-backups/${id}${qs}`);
+    }
+
     // SMB
     async getSmbPresence() {
         return this.request('GET', '/api/smb/presence');
