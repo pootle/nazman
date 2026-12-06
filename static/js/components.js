@@ -104,7 +104,7 @@ async function clearMessageHistory() {
     refreshNotificationBadge();
 }
 
-// Format a millisecond duration as human-readable (e.g. 1h 2m 3s).
+// Format a millisecond duration as human-readable (e.g. 45s, 3m 5s, 2h 10m, 3d 4h).
 function formatDuration(ms) {
     if (ms == null) return '';
     const total = Math.round(ms / 1000);
@@ -113,7 +113,8 @@ function formatDuration(ms) {
     const secs = total % 60;
     if (mins < 60) return `${mins}m ${secs}s`;
     const hours = Math.floor(mins / 60);
-    return `${hours}h ${mins % 60}m`;
+    if (hours < 24) return `${hours}h ${mins % 60}m`;
+    return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
 // Format bytes to human readable

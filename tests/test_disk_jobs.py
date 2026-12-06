@@ -5,6 +5,8 @@ the new disks API endpoints, task-status integration and the schema migration.
 import asyncio
 import contextlib
 import os
+import threading
+import time
 import pytest
 from unittest.mock import patch, AsyncMock, MagicMock
 
@@ -130,27 +132,17 @@ async def test_start_test_hdd_two_pattern(job_env):
 
     with patch.object(DiskManager, "get_smart_details",
                       new_callable=AsyncMock, return_value=_smart_report()), \
-         patch("nazman.managers.disk_jobs.run_tracked",
-               new_callable=AsyncMock, return_value=("0\n", "", 0)) as tracked:
+         patch("nazman.managers.disk_jobs.bulkio.write_surface",
+               return_value=disk.size_bytes) as write, \
+         patch("nazman.managers.disk_jobs.bulkio.verify_surface",
+               return_value=0) as verify:
         view = await mgr.start_test(db, disk.id, two_pattern=True)
         assert view["status"] == "running"
         await mgr._tasks[disk.id]
 
-    assert tracked.call_count == 4
-    write_stages = tracked.call_args_list[0].args[0]
-    assert write_stages == [
-        ["dd", "if=/dev/zero", "bs=16M"],
-        ["tr", "\\000", "\\125"],
-        ["dd", "of=/dev/sda", "bs=16M", "oflag=direct"],
-    ]
-    verify_stages = tracked.call_args_list[1].args[0]
-    assert verify_stages == [
-        ["dd", "if=/dev/sda", "bs=16M", "iflag=direct"],
-        ["tr", "-d", "\\125"],
-        ["wc", "-c"],
-    ]
-    second_write = tracked.call_args_list[2].args[0]
-    assert second_write[1] == ["tr", "\\000", "\\252"]
+    assert [c.args[0] for c in write.call_args_list] == ["/dev/sda", "/dev/sda"]
+    assert [c.args[1] for c in write.call_args_list] == [0x55, 0xAA]
+    assert [c.args[1] for c in verify.call_args_list] == [0x55, 0xAA]
 
     job = mgr.job_view(disk.id)
     assert job["status"] == "passed"
@@ -175,12 +167,16 @@ async def test_start_test_hdd_single_pattern_runs_one_pass(job_env):
 
     with patch.object(DiskManager, "get_smart_details",
                       new_callable=AsyncMock, return_value=_smart_report()), \
-         patch("nazman.managers.disk_jobs.run_tracked",
-               new_callable=AsyncMock, return_value=("0\n", "", 0)) as tracked:
+         patch("nazman.managers.disk_jobs.bulkio.write_surface",
+               return_value=disk.size_bytes) as write, \
+         patch("nazman.managers.disk_jobs.bulkio.verify_surface",
+               return_value=0) as verify:
         await mgr.start_test(db, disk.id, two_pattern=False)
         await mgr._tasks[disk.id]
 
-    assert tracked.call_count == 2
+    assert write.call_count == 1
+    assert write.call_args.args[1] == 0x55
+    assert verify.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -191,14 +187,12 @@ async def test_start_test_hdd_verify_mismatch_fails(job_env):
     db.commit()
     _present()
 
-    async def fake_tracked(stages, **kwargs):
-        if stages[-1] == ["wc", "-c"]:
-            return ("4096\n", "", 0)  # verify read: bytes that did not match
-        return ("", "", 0)
-
     with patch.object(DiskManager, "get_smart_details",
                       new_callable=AsyncMock, return_value=_smart_report()), \
-         patch("nazman.managers.disk_jobs.run_tracked", side_effect=fake_tracked):
+         patch("nazman.managers.disk_jobs.bulkio.write_surface",
+               return_value=disk.size_bytes), \
+         patch("nazman.managers.disk_jobs.bulkio.verify_surface",
+               return_value=4096):
         await mgr.start_test(db, disk.id, two_pattern=False)
         await mgr._tasks[disk.id]
 
@@ -221,11 +215,13 @@ async def test_start_test_sdd_smart_only_with_lifecycle(job_env):
     ])
     with patch.object(DiskManager, "get_smart_details",
                       new_callable=AsyncMock, return_value=smart), \
-         patch("nazman.managers.disk_jobs.run_tracked", new_callable=AsyncMock) as tracked:
+         patch("nazman.managers.disk_jobs.bulkio.write_surface") as write, \
+         patch("nazman.managers.disk_jobs.bulkio.verify_surface") as verify:
         await mgr.start_test(db, disk.id)
         await mgr._tasks[disk.id]
 
-    tracked.assert_not_called()
+    write.assert_not_called()
+    verify.assert_not_called()
     db.refresh(disk)
     assert disk.lifecycle_used == 10
     assert disk.last_test_result == "passed"
@@ -239,15 +235,16 @@ async def test_start_test_conflict_while_running(job_env):
     db.commit()
     _present()
 
-    release = asyncio.Event()
+    release = threading.Event()
 
-    async def slow_tracked(stages, **kwargs):
-        await release.wait()
-        return ("0\n", "", 0)
+    def slow_write(device, pattern, total, **kwargs):
+        release.wait()
+        return total
 
     with patch.object(DiskManager, "get_smart_details",
                       new_callable=AsyncMock, return_value=_smart_report()), \
-         patch("nazman.managers.disk_jobs.run_tracked", side_effect=slow_tracked):
+         patch("nazman.managers.disk_jobs.bulkio.write_surface",
+               side_effect=slow_write):
         await mgr.start_test(db, disk.id)
         with pytest.raises(ConflictError):
             await mgr.start_test(db, disk.id)
@@ -263,14 +260,15 @@ async def test_cancel_running_job(job_env):
     db.commit()
     _present()
 
-    async def cancellable_tracked(stages, *, should_cancel=None, **kwargs):
-        while not (should_cancel and should_cancel()):
-            await asyncio.sleep(0.02)
+    def cancellable_write(device, pattern, total, *, should_cancel=None, **kwargs):
+        while should_cancel is not None and not should_cancel():
+            time.sleep(0.02)
         raise JobCancelledError(command="cancelled in test")
 
     with patch.object(DiskManager, "get_smart_details",
                       new_callable=AsyncMock, return_value=_smart_report()), \
-         patch("nazman.managers.disk_jobs.run_tracked", side_effect=cancellable_tracked):
+         patch("nazman.managers.disk_jobs.bulkio.write_surface",
+               side_effect=cancellable_write):
         await mgr.start_test(db, disk.id)
         view = mgr.cancel(disk.id)
         assert view["cancel_requested"] is True
@@ -287,6 +285,101 @@ def test_cancel_without_job_raises_404(job_env):
         mgr.cancel(12345)
 
 
+# ── Progress, speed and ETA ────────────────────────────────────────────────
+
+def test_progress_callback_fractional_pct_speed_eta(job_env):
+    mgr, _, _ = job_env
+    job = mgr._new_job(_mk_disk(), "test")
+    total = 10_000_000_000_000
+    cb = mgr._make_progress_callback(job, total)
+
+    with patch("nazman.managers.disk_jobs.time") as fake_time:
+        fake_time.monotonic.return_value = 100.0
+        cb(59_000_000_000)
+        # The old int() truncation rendered this as 0 — an invisible bar.
+        assert job["progress_pct"] == 0.59
+        assert job["speed_bps"] is None
+        assert job["eta_seconds"] is None
+
+        fake_time.monotonic.return_value = 102.0
+        cb(89_000_000_000)  # 30 GB in 2 s
+        assert job["speed_bps"] == 15_000_000_000
+        assert job["eta_seconds"] == pytest.approx(
+            (total - 89_000_000_000) / 15_000_000_000)
+
+        fake_time.monotonic.return_value = 104.0
+        cb(119_000_000_000)  # same rate → EMA stays put
+        assert job["speed_bps"] == pytest.approx(15_000_000_000)
+        assert job["progress_pct"] == 1.19
+
+
+def test_speed_state_resets_per_phase_and_clears_on_finish(job_env):
+    mgr, _, _ = job_env
+    job = mgr._new_job(_mk_disk(), "test")
+    cb = mgr._make_progress_callback(job, 1_000_000)
+    cb(500_000)
+    assert job["progress_pct"] == 50.0
+
+    mgr._set_phase(job, "verifying", "verifying 0x55 (pass 2/2)", 0)
+    assert job["speed_bps"] is None
+    assert job["eta_seconds"] is None
+    assert job["_rate"] == {"bytes": None, "t": None, "speed": None}
+
+    job["speed_bps"] = 123.0
+    job["eta_seconds"] = 45.0
+    view = mgr._public_view(job)
+    assert view["speed_bps"] == 123.0
+    assert view["eta_seconds"] == 45.0
+
+    mgr._finish(job, "passed", "passed")
+    assert job["progress_pct"] == 100
+    assert job["speed_bps"] is None
+    assert job["eta_seconds"] is None
+
+
+@pytest.mark.asyncio
+async def test_run_bulk_reports_worker_progress(job_env):
+    mgr, _, _ = job_env
+    job = mgr._new_job(_mk_disk(), "test")
+    total = 1_000_000
+
+    def fn(device, pattern, total_bytes, *, on_progress=None, should_cancel=None, **kw):
+        on_progress(total_bytes // 2)
+        on_progress(total_bytes)
+        return total_bytes
+
+    result = await mgr._run_bulk(
+        job, fn, device_path="/dev/sda", pattern=0x55, total_bytes=total,
+        timeout=10, op="write", category="disk-test",
+    )
+    assert result == total
+    assert job["progress_pct"] == 99.0  # capped until the phase finishes
+    assert job["speed_bps"] is None     # sub-second samples don't estimate speed
+
+
+@pytest.mark.asyncio
+async def test_run_bulk_timeout_stops_worker(job_env):
+    mgr, _, _ = job_env
+    job = mgr._new_job(_mk_disk(), "test")
+    started = threading.Event()
+    stopped = threading.Event()
+
+    def fn(device, pattern, total_bytes, *, should_cancel=None, **kw):
+        started.set()
+        while should_cancel is not None and not should_cancel():
+            time.sleep(0.01)
+        stopped.set()
+        return total_bytes
+
+    with pytest.raises(CommandTimeoutError):
+        await mgr._run_bulk(
+            job, fn, device_path="/dev/sda", pattern=0x55, total_bytes=1024,
+            timeout=0.2, op="write", category="disk-test",
+        )
+    assert started.is_set()
+    assert stopped.wait(2), "worker did not observe the stop flag"
+
+
 @pytest.mark.asyncio
 async def test_active_jobs_feeds_task_status(job_env):
     from nazman.services.task_status import TaskStatusService
@@ -297,21 +390,24 @@ async def test_active_jobs_feeds_task_status(job_env):
     db.commit()
     _present()
 
-    release = asyncio.Event()
+    release = threading.Event()
 
-    async def slow_tracked(stages, **kwargs):
-        await release.wait()
-        return ("0\n", "", 0)
+    def slow_write(device, pattern, total, **kwargs):
+        release.wait()
+        return total
 
     with patch.object(DiskManager, "get_smart_details",
                       new_callable=AsyncMock, return_value=_smart_report()), \
-         patch("nazman.managers.disk_jobs.run_tracked", side_effect=slow_tracked):
+         patch("nazman.managers.disk_jobs.bulkio.write_surface",
+               side_effect=slow_write):
         await mgr.start_test(db, disk.id)
         entries = mgr.active_jobs()
         assert len(entries) == 1
         assert entries[0]["kind"] == "disk"
         assert entries[0]["label"] == "Test sda"
         assert entries[0]["link"] == "/disks"
+        assert entries[0]["speed_bps"] is None
+        assert entries[0]["eta_seconds"] is None
 
         backup_groups = MagicMock()
         backup_groups.list_sessions = AsyncMock(return_value=[])
@@ -382,18 +478,21 @@ async def test_start_wipe_hdd_falls_back_to_zeros_write(job_env):
 
     async def fake_tracked(stages, **kwargs):
         calls.append(stages)
-        if stages[0][0] == "hdparm":
-            return ("", "Security mode is frozen", 1)
-        return ("", "", 0)
+        return ("", "Security mode is frozen", 1)
 
     with patch("nazman.managers.disk_jobs.run_tracked", side_effect=fake_tracked), \
+         patch("nazman.managers.disk_jobs.bulkio.write_surface",
+               return_value=disk.size_bytes) as zeros, \
          patch.object(DiskJobManager, "_sample_verify",
                       new_callable=AsyncMock, return_value=_CLEAN_VERDICT):
         await mgr.start_wipe(db, disk.id)
         await mgr._tasks[disk.id]
 
-    assert len(calls) == 2
-    assert calls[1][0][0] == "dd"
+    assert len(calls) == 1
+    assert calls[0][0][0] == "hdparm"
+    assert zeros.call_count == 1
+    assert zeros.call_args.args[0] == "/dev/sda"
+    assert zeros.call_args.args[1] == 0
     job = mgr.job_view(disk.id)
     assert job["status"] == "passed"
     assert "full zeros write" in job["result"]
@@ -497,18 +596,20 @@ async def test_api_start_test_and_conflict_and_cancel(client, db_session):
     db_session.commit()
     _present()
 
-    async def cancellable(stages, *, should_cancel=None, **kwargs):
-        # Blocks on the app loop until cancellation is requested, so the job
-        # is guaranteed to still be running for the conflict check.
-        while should_cancel and not should_cancel():
-            await asyncio.sleep(0.01)
+    def cancellable(device, pattern, total, *, should_cancel=None, **kwargs):
+        # Runs in the bulk worker thread; blocks until cancellation is
+        # requested, so the job is guaranteed to still be running for the
+        # conflict check.
+        while should_cancel is not None and not should_cancel():
+            time.sleep(0.01)
         raise JobCancelledError(command="cancelled in api test")
 
     with patch("nazman.managers.zfs_manager.ZfsManager.get_pool_members",
                new_callable=AsyncMock, return_value={}), \
          patch.object(DiskManager, "get_smart_details",
                       new_callable=AsyncMock, return_value=_smart_report()), \
-         patch("nazman.managers.disk_jobs.run_tracked", side_effect=cancellable):
+         patch("nazman.managers.disk_jobs.bulkio.write_surface",
+               side_effect=cancellable):
         response = client.post(f"/api/disks/{disk.id}/test", json={})
         assert response.status_code == 200
         assert response.json()["status"] == "running"

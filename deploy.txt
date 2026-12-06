@@ -51,6 +51,7 @@ nazman/utils/backup_manifest.py
 nazman/utils/provisioning.py
 nazman/utils/temperature.py
 nazman/utils/paths.py
+nazman/utils/bulkio.py
 nazman/utils/telegram.py
 nazman/api/__init__.py
 nazman/api/auth.py

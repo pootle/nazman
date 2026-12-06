@@ -460,6 +460,7 @@ body {
     font-size: 0.9em;
 }
 .disk-job-label { white-space: nowrap; }
+.disk-job-meta { white-space: nowrap; font-size: 0.85em; }
 .disk-job-bar {
     flex: 1;
     max-width: 320px;

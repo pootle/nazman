@@ -126,14 +126,17 @@ function renderActiveTasksModal(tasks) {
         const bar = pct != null
             ? `<div class="task-progress"><div class="task-progress-fill" style="width:${pct}%"></div></div>`
             : `<div class="task-progress task-progress-indeterminate"><div class="task-progress-fill"></div></div>`;
-        const detail = t.detail ? `<span class="text-muted">${escapeHtml(t.detail)}</span>` : '';
-        const started = t.started_at ? `<span class="text-muted">started ${formatDate(t.started_at)}</span>` : '';
+        const metaBits = [];
+        if (t.detail) metaBits.push(`<span class="text-muted">${escapeHtml(t.detail)}</span>`);
+        if (t.speed_bps) metaBits.push(`<span class="text-muted">${formatBytes(t.speed_bps, 1)}/s</span>`);
+        if (t.eta_seconds != null) metaBits.push(`<span class="text-muted">ETA ${formatDuration(t.eta_seconds * 1000)}</span>`);
+        if (t.started_at) metaBits.push(`<span class="text-muted">started ${formatDate(t.started_at)}</span>`);
         const link = t.link ? `<a class="task-link" href="${escapeHtml(t.link)}">View</a>` : '';
         return `<div class="task-entry">
             <div class="task-head">
                 <span class="task-kind">${escapeHtml(t.kind)}</span>
                 <span class="task-label">${escapeHtml(t.label || '')}</span>
-                <span class="task-meta">${detail} ${started}</span>
+                <span class="task-meta">${metaBits.join(' ')}</span>
                 ${link}
             </div>
             ${bar}

@@ -339,11 +339,19 @@ function jobCell(disk) {
         const bar = pct != null
             ? `<div class="disk-job-bar"><div class="disk-job-bar-fill" style="width:${pct}%"></div></div>`
             : '<div class="disk-job-bar disk-job-bar-indeterminate"><div class="disk-job-bar-fill"></div></div>';
+        const bits = [];
+        if (pct != null) bits.push(`${pct < 1 ? Number(pct.toFixed(2)) : pct < 10 ? Number(pct.toFixed(1)) : Math.round(pct)}%`);
+        if (j.speed_bps) bits.push(`${formatBytes(j.speed_bps, 1)}/s`);
+        if (j.eta_seconds != null) bits.push(`ETA ${formatDuration(j.eta_seconds * 1000)}`);
+        const meta = bits.length
+            ? `<span class="disk-job-meta text-muted">${bits.join(' · ')}</span>`
+            : '';
         return `
             <div class="disk-job">
                 <div class="disk-job-label" title="${escapeHtml(j.kind === 'test' ? 'Test' : 'Wipe')} ${escapeHtml(j.device_name || '')}">
                     ${escapeHtml(j.detail || j.phase)}${j.cancel_requested ? ' — cancelling…' : ''}
                 </div>
+                ${meta}
                 ${bar}
                 ${j.cancel_requested ? '' : `<button class="btn btn-sm btn-warning" onclick="cancelDiskJob(${disk.id})">
                     <i class="fas fa-stop"></i> Cancel</button>`}

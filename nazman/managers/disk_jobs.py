@@ -9,8 +9,10 @@ on completion.  One job per disk at a time; a second start yields
 ``ConflictError``.
 
 The disk domain itself (identity, guards, SMART) stays in :class:`DiskManager`
-via constructor injection; this module owns only the job lifecycle and the
-bulk-I/O command sequences each phase runs.
+via constructor injection; this module owns only the job lifecycle.  Whole
+surface reads/writes go through :mod:`nazman.utils.bulkio` (in-process,
+page-aligned O_DIRECT — no dependence on the system ``dd``); device commands
+such as secure erase and blkdiscard remain subprocesses via ``run_tracked``.
 """
 
 from __future__ import annotations
@@ -19,15 +21,21 @@ import asyncio
 import logging
 import os
 import random
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
 from ..models.disk import Disk
+from ..utils import bulkio
+from ..utils.command_log import command_log
 from ..utils.commands import run_tracked
 from ..utils.devices import get_device_name
-from ..utils.exceptions import ConflictError, JobCancelledError, NotFoundError
+from ..utils.exceptions import (
+    CommandTimeoutError, ConflictError, JobCancelledError, NotFoundError,
+)
 from ..utils.notification_store import notification_store
 
 if TYPE_CHECKING:
@@ -35,16 +43,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Assumed worst-case sequential throughput used for generous phase timeouts
-# and duration estimates (a sick 5400rpm drive on a slow USB bridge is the
-# floor we plan for; healthy media is several times faster).
-_MIN_BYTES_PER_SEC = 20_000_000
+# Assumed worst-case sequential throughput used for the generous whole-surface
+# timeout backstop (a genuinely sick drive on a slow USB bridge; healthy media
+# is far faster, and live speed/ETA reporting makes stalls visible long before
+# this backstop would ever fire on slow-but-working media).
+_MIN_BYTES_PER_SEC = 5_000_000
 
 # 0x55 / 0xAA fills: the same alternating-bit patterns badblocks uses, chosen
 # so pass 2 always proves the write path actually changed the media (a disk
 # that merely reports success while still holding zeros fails verification).
-# tr generates and strips them without reference files.
-_PATTERNS: Tuple[Tuple[int, str], ...] = ((0x55, "\\125"), (0xAA, "\\252"))
+_PATTERNS: Tuple[int, ...] = (0x55, 0xAA)
 
 _SAMPLE_BLOCK = 65536
 _SAMPLE_MAX = 16384
@@ -128,6 +136,8 @@ class DiskJobManager:
                 "label": f"{'Test' if job['kind'] == 'test' else 'Wipe'} {job['device_name']}",
                 "detail": job.get("detail"),
                 "progress_pct": job.get("progress_pct"),
+                "speed_bps": job.get("speed_bps"),
+                "eta_seconds": job.get("eta_seconds"),
                 "started_at": job.get("started_at"),
                 "link": "/disks",
             })
@@ -160,6 +170,9 @@ class DiskJobManager:
             "phase": "starting",
             "detail": None,
             "progress_pct": None,
+            "speed_bps": None,
+            "eta_seconds": None,
+            "_rate": {"bytes": None, "t": None, "speed": None},
             "result": None,
             "cancel_requested": False,
             "started_at": _utcnow(),
@@ -169,17 +182,22 @@ class DiskJobManager:
 
     def _set_phase(
         self, job: Dict[str, Any], phase: str, detail: str,
-        progress_pct: Optional[int] = None,
+        progress_pct: Optional[float] = None,
     ) -> None:
         job["phase"] = phase
         job["detail"] = detail
         job["progress_pct"] = progress_pct
+        job["speed_bps"] = None
+        job["eta_seconds"] = None
+        job["_rate"] = {"bytes": None, "t": None, "speed": None}
 
     def _finish(self, job: Dict[str, Any], status: str, result: Optional[str]) -> None:
         job["status"] = status
         job["result"] = result
         job["detail"] = result
         job["progress_pct"] = 100 if status == "passed" else job.get("progress_pct")
+        job["speed_bps"] = None
+        job["eta_seconds"] = None
 
     def _public_view(self, job: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -190,21 +208,105 @@ class DiskJobManager:
             "phase": job["phase"],
             "detail": job["detail"],
             "progress_pct": job["progress_pct"],
+            "speed_bps": job["speed_bps"],
+            "eta_seconds": job["eta_seconds"],
             "result": job["result"],
             "cancel_requested": job["cancel_requested"],
             "started_at": job["started_at"],
         }
 
     def _make_progress_callback(self, job: Dict[str, Any], total: Optional[int]):
+        """Byte-precise progress with an EMA-smoothed speed and ETA.
+
+        Called from the bulk-I/O worker thread; only GIL-atomic scalar writes
+        into the job dict, which the event loop reads for the job view.
+        """
         def callback(bytes_done: int) -> None:
             if not total:
                 return
-            pct = min(99, int(bytes_done * 100 / total))
-            self._set_phase(job, job["phase"], job["detail"], pct)
+            now = time.monotonic()
+            rate = job["_rate"]
+            if rate["bytes"] is None:
+                rate["bytes"], rate["t"] = bytes_done, now
+            elif now - rate["t"] >= 1.0:
+                inst = (bytes_done - rate["bytes"]) / (now - rate["t"])
+                rate["speed"] = inst if rate["speed"] is None else (
+                    0.7 * rate["speed"] + 0.3 * inst
+                )
+                rate["bytes"], rate["t"] = bytes_done, now
+            job["progress_pct"] = min(99.0, round(bytes_done * 100 / total, 2))
+            speed = rate["speed"]
+            job["speed_bps"] = speed
+            job["eta_seconds"] = (
+                max(0.0, (total - bytes_done) / speed) if speed and speed > 1 else None
+            )
         return callback
 
     def _should_cancel(self, job: Dict[str, Any]):
         return lambda: bool(job["cancel_requested"])
+
+    async def _run_bulk(
+        self, job: Dict[str, Any], fn, *, device_path: str, pattern: Optional[int],
+        total_bytes: int, timeout: int, op: str, category: str,
+    ) -> Any:
+        """Run a blocking :mod:`bulkio` operation in a dedicated worker thread.
+
+        The worker reports exact byte progress (see
+        :meth:`_make_progress_callback`) and observes cancellation between
+        chunks.  On timeout the stop flag is raised so the worker halts at
+        its next chunk boundary instead of carrying on behind a dead job.
+        """
+        flags = {"stop": False}
+
+        def should_cancel() -> bool:
+            return flags["stop"] or bool(job["cancel_requested"])
+
+        desc = f"bulk {op} {device_path}"
+        if pattern is not None:
+            desc += f" 0x{pattern:02X}"
+        start = time.monotonic()
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nazman-bulk")
+        future = executor.submit(
+            fn, device_path, pattern, total_bytes,
+            on_progress=self._make_progress_callback(job, total_bytes),
+            should_cancel=should_cancel,
+        )
+        try:
+            result = await asyncio.wait_for(asyncio.wrap_future(future), timeout=timeout)
+        except asyncio.TimeoutError:
+            flags["stop"] = True
+            command_log.record(
+                command=desc, status="timeout",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                op=op, category=category,
+            )
+            raise CommandTimeoutError(command=desc, timeout=timeout)
+        except JobCancelledError:
+            command_log.record(
+                command=desc, status="cancelled",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                op=op, category=category,
+            )
+            raise
+        except Exception as e:
+            command_log.record(
+                command=desc, status="failed", returncode=-1, stderr=str(e),
+                duration_ms=int((time.monotonic() - start) * 1000),
+                op=op, category=category,
+            )
+            raise
+        except BaseException:
+            flags["stop"] = True
+            raise
+        else:
+            command_log.record(
+                command=desc, status="success", returncode=0,
+                duration_ms=int((time.monotonic() - start) * 1000),
+                op=op, category=category,
+            )
+            return result
+        finally:
+            executor.shutdown(wait=False)
 
     # ── Test worker ───────────────────────────────────────────────────────
 
@@ -231,14 +333,14 @@ class DiskJobManager:
 
             if disk_type == "hdd":
                 patterns = _PATTERNS if two_pattern else _PATTERNS[:1]
-                for i, (byte_val, tr_octal) in enumerate(patterns, start=1):
+                for i, byte_val in enumerate(patterns, start=1):
                     passes = f"pass {i}/{len(patterns)}"
                     label = f"0x{byte_val:02X}"
                     await self._write_pattern(
-                        job, device_path, size_bytes, tr_octal, label, passes,
+                        job, device_path, size_bytes, byte_val, label, passes,
                     )
                     await self._verify_pattern(
-                        job, device_path, size_bytes, tr_octal, label, passes,
+                        job, device_path, size_bytes, byte_val, label, passes,
                         reasons,
                     )
             else:
@@ -266,52 +368,34 @@ class DiskJobManager:
 
     async def _write_pattern(
         self, job: Dict[str, Any], device_path: str, size_bytes: int,
-        tr_octal: str, label: str, passes: str,
+        byte_val: int, label: str, passes: str,
     ) -> None:
         self._set_phase(job, "writing", f"writing {label} ({passes})", 0)
-        await run_tracked(
-            [
-                ["dd", "if=/dev/zero", "bs=16M"],
-                ["tr", "\\000", tr_octal],
-                ["dd", f"of={device_path}", "bs=16M", "oflag=direct"],
-            ],
+        await self._run_bulk(
+            job, bulkio.write_surface,
+            device_path=device_path, pattern=byte_val, total_bytes=size_bytes,
             timeout=_bulk_timeout(size_bytes),
-            progress_total=size_bytes,
-            progress_kind="write",
-            on_progress=self._make_progress_callback(job, size_bytes),
-            should_cancel=self._should_cancel(job),
-            op="write",
-            category="disk-test",
+            op="write", category="disk-test",
         )
 
     async def _verify_pattern(
         self, job: Dict[str, Any], device_path: str, size_bytes: int,
-        tr_octal: str, label: str, passes: str, reasons: List[str],
+        byte_val: int, label: str, passes: str, reasons: List[str],
     ) -> None:
         self._set_phase(job, "verifying", f"verifying {label} ({passes})", 0)
-        stdout, stderr, returncode = await run_tracked(
-            [
-                ["dd", f"if={device_path}", "bs=16M", "iflag=direct"],
-                ["tr", "-d", tr_octal],
-                ["wc", "-c"],
-            ],
-            timeout=_bulk_timeout(size_bytes),
-            progress_total=size_bytes,
-            progress_kind="read",
-            on_progress=self._make_progress_callback(job, size_bytes),
-            should_cancel=self._should_cancel(job),
-            op="read",
-            category="disk-test",
-            check=False,
-        )
-        if returncode != 0:
-            reasons.append(f"verify read error on {label}: {(stderr or '').strip()[:200]}")
-            return
         try:
-            mismatched = int(stdout.strip() or "0")
-        except ValueError:
-            mismatched = -1
-        if mismatched != 0:
+            mismatched = await self._run_bulk(
+                job, bulkio.verify_surface,
+                device_path=device_path, pattern=byte_val, total_bytes=size_bytes,
+                timeout=_bulk_timeout(size_bytes),
+                op="read", category="disk-test",
+            )
+        except (JobCancelledError, CommandTimeoutError):
+            raise
+        except OSError as e:
+            reasons.append(f"verify read error on {label}: {str(e)[:200]}")
+            return
+        if mismatched:
             reasons.append(
                 f"verify {label}: {mismatched} bytes did not match the written pattern"
             )
@@ -435,13 +519,10 @@ class DiskJobManager:
         if rc == 0:
             return "ATA security erase", None
         self._set_phase(job, "erasing", "full zeros write (fallback)", 0)
-        await run_tracked(
-            [["dd", "if=/dev/zero", f"of={device_path}", "bs=16M", "oflag=direct"]],
+        await self._run_bulk(
+            job, bulkio.write_surface,
+            device_path=device_path, pattern=0, total_bytes=size_bytes,
             timeout=_bulk_timeout(size_bytes),
-            progress_total=size_bytes,
-            progress_kind="write",
-            on_progress=self._make_progress_callback(job, size_bytes),
-            should_cancel=self._should_cancel(job),
             op="write", category="disk-wipe",
         )
         return (
