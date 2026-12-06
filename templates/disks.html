@@ -179,7 +179,6 @@ function renderDisks() {
                 <tr>
                     <th style="width:32px"></th>
                     <th>Device</th>
-                    <th>Model</th>
                     <th>Size</th>
                     <th>Type</th>
                     <th>Health</th>
@@ -209,6 +208,10 @@ function diskSortRank(disk) {
     return 0;
 }
 
+function truncateLabel(label, max = 12) {
+    return label.length > max ? label.slice(0, max) + '…' : label;
+}
+
 function diskRow(disk) {
     const isDead = disk.status === 'dead';
     const isRemoved = disk.status === 'removed';
@@ -220,10 +223,9 @@ function diskRow(disk) {
         <tr class="${isDead ? 'dead-row' : (isRemoved ? 'removed-row' : '')}" data-disk-id="${disk.id}">
             <td>${present ? `<input type="checkbox" class="disk-cb" value="${disk.id}">` : ''}</td>
             <td>
-                <a href="javascript:void(0)" onclick="openDiskDetails(${disk.id}); return false;" title="View details">${label}</a>
+                <a href="javascript:void(0)" onclick="openDiskDetails(${disk.id}); return false;" title="${escapeHtml(label)}">${escapeHtml(truncateLabel(label))}</a>
                 ${absentBadge} ${isRemoved ? '<span class="badge badge-removed">removed</span>' : ''}
             </td>
-            <td>${disk.model || 'Unknown'}</td>
             <td>${formatBytes(disk.size_bytes)}</td>
             <td><span class="badge badge-${disk.disk_type}">${disk.disk_type}</span></td>
             <td>${healthCell(disk)}</td>
@@ -312,7 +314,7 @@ function actionButtons(disk) {
     if (isDead) {
         out += `<button class="btn btn-sm btn-primary" onclick="resurrectDisk(${disk.id})">Resurrect</button>`;
     } else if (!isRemoved && present) {
-        out += `<button class="btn btn-sm btn-danger" onclick="markDead(${disk.id})">Dead</button>`;
+        out += `<button class="btn btn-sm btn-danger" onclick="markDead(${disk.id})" title="Mark as dead — excludes it from normal use">Kill</button>`;
     }
     if (isRemoved || !present) {
         out += `<button class="btn btn-sm btn-secondary" onclick="dropDisk(${disk.id})">Drop</button>`;
@@ -326,7 +328,7 @@ function diskIsBusy(disk) {
 
 function jobRow(disk) {
     if (!disk.job) return '';
-    return `<tr class="disk-job-row"><td colspan="11">${jobCell(disk)}</td></tr>`;
+    return `<tr class="disk-job-row"><td colspan="10">${jobCell(disk)}</td></tr>`;
 }
 
 function jobCell(disk) {
@@ -720,7 +722,7 @@ function openDiskDetails(diskId) {
 
 async function markDead(diskId) {
     const disk = disks.find(d => d.id === diskId);
-    if (!confirm(`Mark ${disk.device_name} as dead?`)) return;
+    if (!confirm(`Kill ${disk.device_name}?`)) return;
     try {
         await api.updateDisk(diskId, { status: 'dead' });
         showAlert(`${disk.device_name} marked as dead`, 'success');
