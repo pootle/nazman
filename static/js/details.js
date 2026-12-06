@@ -258,6 +258,8 @@ async function renderDisk(id) {
         <div style="margin-bottom:6px"><span class="detail-key">Device ID</span><span class="detail-val mono">${escapeHtml(deviceId)}</span></div>
         <div style="margin-bottom:6px"><span class="detail-key">Size</span><span class="detail-val">${formatBytes(d.size_bytes)}</span></div>
         <div style="margin-bottom:6px"><span class="detail-key">Type</span><span class="detail-val">${escapeHtml(d.disk_type || '—')}</span></div>
+        <div style="margin-bottom:6px"><span class="detail-key">Lifecycle used</span><span class="detail-val">${d.lifecycle_used != null ? d.lifecycle_used + '%' : 'n/a'}</span></div>
+        <div style="margin-bottom:6px"><span class="detail-key">Last test</span><span class="detail-val">${d.last_test_result ? escapeHtml(d.last_test_result) + (d.last_test_at ? ' — ' + formatDate(d.last_test_at) : '') : 'never'}</span></div>
         ${roleRows}
         <div><span class="detail-key">Health</span><span class="detail-val">${healthCell(d)}</span></div>`;
 

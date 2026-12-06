@@ -80,7 +80,7 @@ class DiskViewService:
                     rec = backup_map[disk.id]
                     role, role_detail, backup_state = "backup", rec.get("label"), rec.get("status")
                 else:
-                    role, role_detail, backup_state = "unused", None, None
+                    role, role_detail, backup_state = "unknown", None, None
 
             disk_usage = usage.get(disk.id, {})
             entry = get_device_entry(disk) or {}

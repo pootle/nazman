@@ -134,8 +134,21 @@ class NasManAPI {
         return this.request('DELETE', `/api/disks/${diskId}`);
     }
 
-    async secureWipeDisk(diskId) {
-        return this.request('POST', `/api/disks/${diskId}/secure-wipe`);
+    async testDisk(diskId, opts = {}) {
+        return this.request('POST', `/api/disks/${diskId}/test`, {
+            two_pattern: opts.twoPattern !== false,
+            retain_knowledge: !!opts.retainKnowledge
+        });
+    }
+
+    async secureWipeDisk(diskId, opts = {}) {
+        return this.request('POST', `/api/disks/${diskId}/secure-wipe`, {
+            retain_knowledge: !!opts.retainKnowledge
+        });
+    }
+
+    async cancelDiskJob(diskId) {
+        return this.request('POST', `/api/disks/${diskId}/cancel-job`);
     }
 
     async resurrectDisk(diskId) {

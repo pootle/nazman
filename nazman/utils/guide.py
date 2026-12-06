@@ -16,6 +16,7 @@ GUIDE_PAGES: List[Tuple[str, str]] = [
     ("restore", "Restore & Rebuild"),
     ("alerts", "Set Up Telegram Alerts"),
     ("disk-failure", "Handle a Disk Failure"),
+    ("disk-lifecycle", "Test & Dispose of a Disk"),
     ("recover-dataset", "Recover a Dataset"),
     ("recover-system", "Recover a Complete System"),
     ("install-update", "Install & Update"),

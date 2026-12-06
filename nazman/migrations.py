@@ -26,6 +26,7 @@ def run_migrations(engine, conn) -> None:
     _drop_obsolete_tables(conn)
     _rebuild_disks_table(engine, conn)
     _enforce_disk_serial_uniqueness(conn)
+    _add_disk_test_columns(engine, conn)
     _reset_legacy_backup_tables(engine, conn)
     migrate_backup_tables(engine, conn)
 
@@ -148,6 +149,27 @@ def _enforce_disk_serial_uniqueness(conn) -> None:
             "(SELECT MIN(id) FROM disks WHERE serial IS NOT NULL GROUP BY serial)"
         ))
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS disks_serial_uq ON disks(serial)"))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+
+
+def _add_disk_test_columns(engine, conn) -> None:
+    """Add the disk test/disposal knowledge columns to an existing disks table.
+
+    Idempotent ADD COLUMN surgery for installs predating the take-on/dispose
+    feature; runs after any disks-table rebuild so legacy databases pick the
+    columns up too.
+    """
+    try:
+        existing = {c["name"] for c in inspect(engine).get_columns("disks")}
+        for name, ddl in (
+            ("last_test_at", "ALTER TABLE disks ADD COLUMN last_test_at DATETIME"),
+            ("last_test_result", "ALTER TABLE disks ADD COLUMN last_test_result VARCHAR"),
+            ("lifecycle_used", "ALTER TABLE disks ADD COLUMN lifecycle_used INTEGER"),
+        ):
+            if name not in existing:
+                conn.execute(text(ddl))
         conn.commit()
     except Exception:
         conn.rollback()

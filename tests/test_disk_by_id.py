@@ -356,7 +356,7 @@ async def test_recreate_partition_layout_preserves_slot_uuids(db_session):
     async def fake_write_slot_uuid(device_path, partition_number, slot_uuid):
         written.append((device_path, partition_number, slot_uuid))
 
-    with patch.object(dm, "_assert_writable", new_callable=AsyncMock, return_value=disk), \
+    with patch.object(dm, "assert_writable", new_callable=AsyncMock, return_value=disk), \
          patch.object(dm, "live_device_path", return_value="/dev/sdb"), \
          patch("nazman.managers.disk_manager.run_command", new_callable=AsyncMock,
                return_value=("", "", 0)), \

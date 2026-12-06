@@ -89,7 +89,7 @@ async def test_list_disks_with_data(client, db_session):
         assert data[0]["serial"] == "SN123"
         assert data[0]["partition_count"] == 3
         assert data[0]["free_percent"] == 25
-        assert data[0]["role"] == "unused"
+        assert data[0]["role"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -175,7 +175,7 @@ async def test_enrich_lookups_run_concurrently(db_session):
         "enrich lookups are not running concurrently"
     release.set()
     views = await task
-    assert views[0]["role"] == "unused"
+    assert views[0]["role"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -202,7 +202,7 @@ async def test_enrich_backup_lookup_failure_falls_back_empty(client, db_session)
                       return_value={disk.id: {"partition_count": 0, "free_percent": 100}}):
         views = await service.enrich(db_session, [disk])
 
-    assert views[0]["role"] == "unused"
+    assert views[0]["role"] == "unknown"
     assert views[0]["backup_state"] is None
 
 
@@ -220,7 +220,7 @@ async def test_get_disk(client, db_session):
         data = response.json()
         assert data["device_name"] == "sda"
         assert data["by_id"] == "/dev/disk/by-id/ata-Test_SN123"
-        assert data["role"] == "unused"
+        assert data["role"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -545,7 +545,7 @@ async def test_batch_partition_skips_missing_disk(client):
 
 @pytest.mark.asyncio
 async def test_disk_roles(client, db_session):
-    """GET /api/disks role detection: pool, backup, system, dead, unused."""
+    """GET /api/disks role detection: pool, backup, system, dead, unknown."""
     unused = _mk_disk(by_id="/dev/disk/by-id/ata-Unused", serial="SN_UNUSED")
     pool_disk = _mk_disk(by_id="/dev/disk/by-id/ata-Pool", serial="SN_POOLSON")
     backup_disk = _mk_disk(by_id="/dev/disk/by-id/ata-BackupDisk", serial="SN_BKUP")
@@ -575,7 +575,7 @@ async def test_disk_roles(client, db_session):
         assert response.status_code == 200
         by_id = {d["by_id"]: d for d in response.json()}
 
-        assert by_id[unused.by_id]["role"] == "unused"
+        assert by_id[unused.by_id]["role"] == "unknown"
         assert by_id[pool_disk.by_id]["role"] == "pool"
         assert by_id[pool_disk.by_id]["role_detail"] == "tank"
         assert by_id[pool_disk.by_id]["zfs_errors"] == {"read": 1, "write": 0, "cksum": 0}

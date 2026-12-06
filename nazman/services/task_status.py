@@ -17,16 +17,19 @@ logger = logging.getLogger(__name__)
 
 
 class TaskStatusService:
-    def __init__(self, backup_groups=None, system_restore=None, scheduler=None):
+    def __init__(self, backup_groups=None, system_restore=None, scheduler=None,
+                 disk_jobs=None):
         self.backup_groups = backup_groups
         self.system_restore = system_restore
         self.scheduler = scheduler
+        self.disk_jobs = disk_jobs
 
     async def active_tasks(self, db: Session) -> list[dict]:
         """Every currently-running long task, newest-first within each kind."""
         tasks: list[dict] = []
         tasks.extend(await self._backups(db))
         tasks.extend(self._restores())
+        tasks.extend(self._disk_jobs())
         tasks.extend(await self._scheduled(db))
         return tasks
 
@@ -72,6 +75,15 @@ class TaskStatusService:
             return self.system_restore.active_jobs()
         except Exception:
             logger.warning("could not read restore job", exc_info=True)
+            return []
+
+    def _disk_jobs(self) -> list[dict]:
+        if self.disk_jobs is None:
+            return []
+        try:
+            return self.disk_jobs.active_jobs()
+        except Exception:
+            logger.warning("could not read disk jobs", exc_info=True)
             return []
 
     async def _scheduled(self, db: Session) -> list[dict]:

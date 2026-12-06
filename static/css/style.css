@@ -403,9 +403,88 @@ body {
 .badge-role-pool { background-color: #2980b9; color: white; }
 .badge-role-more { background-color: #34495e; color: white; }
 .badge-role-backup { background-color: #16a085; color: white; }
-.badge-role-unused { background-color: #95a5a6; color: white; }
+.badge-role-unknown { background-color: #95a5a6; color: white; }
 .badge-role-dead { background-color: #c0392b; color: white; }
 .badge-role-removed { background-color: #7f8c8d; color: white; }
+
+/* Role-column filter funnel (disks screen) */
+.role-filter-btn {
+    background: none;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 0 4px;
+    font-size: 0.85em;
+}
+.role-filter-btn:hover,
+.role-filter-btn.active { color: var(--primary-color); }
+.role-filter-th { position: relative; }
+.role-filter-menu {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    z-index: 50;
+    background: var(--card-bg, #2c3e50);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 8px;
+    min-width: 160px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+    margin-top: 4px;
+    text-align: left;
+    font-weight: normal;
+}
+.role-filter-item {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    padding: 3px 4px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.role-filter-actions {
+    display: flex;
+    gap: 6px;
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-color);
+}
+
+/* Per-disk background job row (Test/Wipe progress under the disk row) */
+.disk-job-row > td { padding-top: 0; }
+.disk-job {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 8px;
+    font-size: 0.9em;
+}
+.disk-job-label { white-space: nowrap; }
+.disk-job-bar {
+    flex: 1;
+    max-width: 320px;
+    height: 8px;
+    background: var(--border-color);
+    border-radius: 4px;
+    overflow: hidden;
+}
+.disk-job-bar-fill {
+    height: 100%;
+    background: var(--primary-color);
+    transition: width 0.3s;
+}
+.disk-job-bar-indeterminate .disk-job-bar-fill {
+    width: 40%;
+    animation: indeterminate 1.2s ease-in-out infinite;
+}
+.disk-job-done { color: #27ae60; }
+.disk-job-failed { color: #e74c3c; }
+.disk-job-cancelled { color: var(--text-muted); }
+
+/* Text utilities used across screens */
+.text-muted { color: var(--text-muted); }
+.text-danger { color: #e74c3c; }
+.text-success { color: #27ae60; }
 .badge-spindown { background-color: #16a085; color: white; }
 
 /* Disk watcher event feed (Backup + Disks pages) */
@@ -972,6 +1051,7 @@ code.event-cmd {
 .alert-success { background-color: var(--success-color); }
 .alert-error { background-color: var(--danger-color); }
 .alert-warning { background-color: var(--warning-color); }
+.alert-info { background-color: var(--primary-color); }
 
 /* Message history modal */
 .message-entry {

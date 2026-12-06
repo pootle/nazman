@@ -15,6 +15,7 @@ nazman/models/scheduler.py
 nazman/models/alert.py
 nazman/managers/__init__.py
 nazman/managers/disk_manager.py
+nazman/managers/disk_jobs.py
 nazman/managers/zfs_manager.py
 nazman/managers/nfs_manager.py
 nazman/managers/backup_manager.py
@@ -104,6 +105,7 @@ docs/backup.md
 docs/restore.md
 docs/alerts.md
 docs/disk-failure.md
+docs/disk-lifecycle.md
 docs/recover-dataset.md
 docs/recover-system.md
 docs/install-update.md

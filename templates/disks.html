@@ -54,6 +54,69 @@
         </div>
     </div>
 </div>
+
+<!-- Disk Test Modal -->
+<div id="disk-test-modal" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width:560px">
+        <div class="modal-header">
+            <h3 id="disk-test-modal-title">Test Disk</h3>
+            <button class="close" onclick="hideDiskTestModal()">&times;</button>
+        </div>
+        <div class="modal-body">
+            <p id="disk-test-info"></p>
+            <div id="disk-test-hdd-options" class="form-group">
+                <label style="display:flex;gap:8px;align-items:flex-start">
+                    <input type="checkbox" id="disk-test-two-pattern" checked
+                        onchange="updateTestEstimate()" style="margin-top:3px">
+                    <span>Thorough 2-pattern test — write 0x55, verify, write 0xAA, verify.
+                        <span class="text-muted">Proves the write path actually hit the media
+                        (a second pattern can never be faked by a lying drive).</span></span>
+                </label>
+            </div>
+            <div id="disk-test-flash-options" class="form-group" style="display:none">
+                <p class="text-muted">Solid-state disk: SMART health check plus lifecycle-used
+                    extraction. No surface write cycle.</p>
+            </div>
+            <div class="form-group">
+                <label style="display:flex;gap:8px;align-items:flex-start">
+                    <input type="checkbox" id="disk-test-retain" style="margin-top:3px">
+                    <span>Keep knowledge &amp; test results on the disk record</span>
+                </label>
+            </div>
+            <p id="disk-test-estimate" class="text-muted"></p>
+            <div class="modal-actions">
+                <button class="btn btn-primary" onclick="startDiskTest()">
+                    <i class="fas fa-vial"></i> Start Test</button>
+                <button class="btn btn-secondary" onclick="hideDiskTestModal()">Cancel</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Disk Wipe Modal -->
+<div id="disk-wipe-modal" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width:560px">
+        <div class="modal-header">
+            <h3 id="disk-wipe-modal-title">Wipe Disk</h3>
+            <button class="close" onclick="hideDiskWipeModal()">&times;</button>
+        </div>
+        <div class="modal-body">
+            <p id="disk-wipe-info"></p>
+            <div class="form-group">
+                <label style="display:flex;gap:8px;align-items:flex-start">
+                    <input type="checkbox" id="disk-wipe-retain" style="margin-top:3px">
+                    <span>Keep knowledge &amp; test results on the disk record
+                        <span class="text-muted">(otherwise they are cleared after a successful wipe)</span></span>
+                </label>
+            </div>
+            <div class="modal-actions">
+                <button class="btn btn-danger" onclick="startDiskWipe()">
+                    <i class="fas fa-eraser"></i> Start Wipe</button>
+                <button class="btn btn-secondary" onclick="hideDiskWipeModal()">Cancel</button>
+            </div>
+        </div>
+    </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
@@ -92,12 +155,23 @@ function refreshDisks() {
 function renderDisks() {
     const container = document.getElementById('disks-table');
 
+    // Manage the job-poll timer on every path (including the early returns
+    // below) so it cannot outlive the running jobs it tracks.
+    maybePollDiskJobs();
+
     if (disks.length === 0) {
         container.innerHTML = '<p class="empty-state">No disks found.</p>';
         return;
     }
 
-    const sorted = [...disks].sort((a, b) => (diskSortRank(a) - diskSortRank(b)) || (a.id - b.id));
+    const sorted = [...disks]
+        .filter(d => roleFilterVisible(d.role))
+        .sort((a, b) => (diskSortRank(a) - diskSortRank(b)) || (a.id - b.id));
+
+    if (sorted.length === 0) {
+        container.innerHTML = '<p class="empty-state">No disks match the current role filter.</p>';
+        return;
+    }
 
     let html = `
         <table class="data-table">
@@ -112,12 +186,12 @@ function renderDisks() {
                     <th>Parts</th>
                     <th>Free</th>
                     <th>Power</th>
-                    <th>Role</th>
+                    <th class="role-filter-th">Role ${roleFilterButtonHtml()}</th>
                     <th>Actions</th>
                 </tr>
             </thead>
             <tbody>
-                ${sorted.map(diskRow).join('')}
+                ${sorted.map(d => diskRow(d) + jobRow(d)).join('')}
             </tbody>
         </table>`;
 
@@ -218,7 +292,7 @@ function roleBadge(disk) {
         case 'removed':
             return '<span class="badge badge-role-removed">Removed</span>';
         default:
-            return '<span class="badge badge-role-unused">Unused</span>';
+            return '<span class="badge badge-role-unknown" title="Unassigned — take it on with Test, or dispose of it with Wipe">Unknown</span>';
     }
 }
 
@@ -226,7 +300,14 @@ function actionButtons(disk) {
     const isDead = disk.status === 'dead';
     const isRemoved = disk.status === 'removed';
     const present = !isDead && !isRemoved && !!disk.device_name;
-    let out = `<button class="btn btn-sm btn-secondary" onclick="openDiskDetails(${disk.id})">
+    let out = '';
+    if (disk.role === 'unknown' && present && !diskIsBusy(disk)) {
+        out += `<button class="btn btn-sm btn-secondary" onclick="openDiskTestModal(${disk.id})" title="Full SMART + surface evaluation — destroys all data">
+            <i class="fas fa-vial"></i> Test</button> `;
+        out += `<button class="btn btn-sm btn-danger" onclick="openDiskWipeModal(${disk.id})" title="Disposal wipe — destroys all data">
+            <i class="fas fa-eraser"></i> Wipe</button> `;
+    }
+    out += `<button class="btn btn-sm btn-secondary" onclick="openDiskDetails(${disk.id})">
         <i class="fas fa-info-circle"></i> Details</button> `;
     if (isDead) {
         out += `<button class="btn btn-sm btn-primary" onclick="resurrectDisk(${disk.id})">Resurrect</button>`;
@@ -237,6 +318,266 @@ function actionButtons(disk) {
         out += `<button class="btn btn-sm btn-secondary" onclick="dropDisk(${disk.id})">Drop</button>`;
     }
     return out;
+}
+
+function diskIsBusy(disk) {
+    return disk.job && disk.job.status === 'running';
+}
+
+function jobRow(disk) {
+    if (!disk.job) return '';
+    return `<tr class="disk-job-row"><td colspan="11">${jobCell(disk)}</td></tr>`;
+}
+
+function jobCell(disk) {
+    const j = disk.job;
+    if (!j) return '';
+    if (j.status === 'running') {
+        const pct = j.progress_pct;
+        const bar = pct != null
+            ? `<div class="disk-job-bar"><div class="disk-job-bar-fill" style="width:${pct}%"></div></div>`
+            : '<div class="disk-job-bar disk-job-bar-indeterminate"><div class="disk-job-bar-fill"></div></div>';
+        return `
+            <div class="disk-job">
+                <div class="disk-job-label" title="${escapeHtml(j.kind === 'test' ? 'Test' : 'Wipe')} ${escapeHtml(j.device_name || '')}">
+                    ${escapeHtml(j.detail || j.phase)}${j.cancel_requested ? ' — cancelling…' : ''}
+                </div>
+                ${bar}
+                ${j.cancel_requested ? '' : `<button class="btn btn-sm btn-warning" onclick="cancelDiskJob(${disk.id})">
+                    <i class="fas fa-stop"></i> Cancel</button>`}
+            </div>`;
+    }
+    if (j.status === 'passed') {
+        return `<div class="disk-job disk-job-done" title="${escapeHtml(j.result || '')}">
+            <i class="fas fa-check-circle"></i> ${escapeHtml(j.result || 'done')}</div>`;
+    }
+    if (j.status === 'cancelled') {
+        return '<div class="disk-job disk-job-cancelled"><i class="fas fa-ban"></i> cancelled</div>';
+    }
+    return `<div class="disk-job disk-job-failed" title="${escapeHtml(j.result || '')}">
+        <i class="fas fa-times-circle"></i> ${escapeHtml(j.result || 'failed')}</div>`;
+}
+
+// ── Role filter ──────────────────────────────────────────────
+
+const ROLE_FILTER_KEY = 'nazman_disk_role_filter';
+const ROLE_FILTER_ROLES = ['pool', 'backup', 'system', 'unknown', 'dead', 'removed'];
+const ROLE_FILTER_LABELS = {
+    pool: 'Pool', backup: 'Backup', system: 'System',
+    unknown: 'Unknown', dead: 'Dead', removed: 'Removed',
+};
+
+function loadRoleFilter() {
+    try {
+        const raw = JSON.parse(localStorage.getItem(ROLE_FILTER_KEY) || 'null');
+        if (raw && typeof raw === 'object') {
+            const out = {};
+            for (const role of ROLE_FILTER_ROLES) out[role] = raw[role] !== false;
+            return out;
+        }
+    } catch (e) { /* corrupted state: fall back to all-visible */ }
+    return Object.fromEntries(ROLE_FILTER_ROLES.map(r => [r, true]));
+}
+
+let roleFilter = loadRoleFilter();
+
+function roleFilterVisible(role) {
+    return roleFilter[role] !== false;
+}
+
+function roleFilterActive() {
+    return ROLE_FILTER_ROLES.some(r => roleFilter[r] === false);
+}
+
+function roleFilterButtonHtml() {
+    const active = roleFilterActive();
+    return `<button class="role-filter-btn${active ? ' active' : ''}" onclick="toggleRoleFilterMenu(event)"
+        title="Show or hide roles"><i class="fas fa-filter"></i></button>
+        <div class="role-filter-menu" id="role-filter-menu" style="display:none">
+            ${ROLE_FILTER_ROLES.map(r => `
+                <label class="role-filter-item">
+                    <input type="checkbox" ${roleFilter[r] !== false ? 'checked' : ''}
+                        onchange="toggleRoleFilter('${r}', this.checked)">
+                    ${ROLE_FILTER_LABELS[r]}
+                </label>`).join('')}
+            <div class="role-filter-actions">
+                <button class="btn btn-sm btn-secondary" onclick="setAllRoleFilters(true)">Show all</button>
+                <button class="btn btn-sm btn-secondary" onclick="setAllRoleFilters(false)">Hide all</button>
+            </div>
+        </div>`;
+}
+
+function toggleRoleFilterMenu(event) {
+    event.stopPropagation();
+    const menu = document.getElementById('role-filter-menu');
+    if (!menu) return;
+    menu.style.display = menu.style.display === 'none' ? '' : 'none';
+}
+
+function toggleRoleFilter(role, visible) {
+    roleFilter[role] = visible;
+    persistRoleFilter();
+    renderDisks();
+}
+
+function setAllRoleFilters(visible) {
+    for (const role of ROLE_FILTER_ROLES) roleFilter[role] = visible;
+    persistRoleFilter();
+    renderDisks();
+}
+
+function persistRoleFilter() {
+    try {
+        localStorage.setItem(ROLE_FILTER_KEY, JSON.stringify(roleFilter));
+    } catch (e) { /* storage full/blocked: filter stays session-only */ }
+}
+
+document.addEventListener('click', (e) => {
+    const menu = document.getElementById('role-filter-menu');
+    if (menu && menu.style.display !== 'none' && !menu.contains(e.target)) {
+        menu.style.display = 'none';
+    }
+});
+
+// ── Disk job polling ─────────────────────────────────────────
+
+let diskJobPollTimer = null;
+
+function maybePollDiskJobs() {
+    const anyRunning = disks.some(d => diskIsBusy(d));
+    if (anyRunning && !diskJobPollTimer) {
+        diskJobPollTimer = setInterval(pollDiskJobs, 5000);
+    } else if (!anyRunning && diskJobPollTimer) {
+        clearInterval(diskJobPollTimer);
+        diskJobPollTimer = null;
+    }
+}
+
+async function pollDiskJobs() {
+    let fresh;
+    try {
+        fresh = await api.getDisks();
+    } catch (e) {
+        return; // keep the last known state; the next tick retries
+    }
+    const hadRunning = disks.some(d => diskIsBusy(d));
+    disks = fresh;
+    renderDisks();
+    if (hadRunning && !disks.some(d => diskIsBusy(d))) {
+        // A job just finished: reload once so persisted results (last test,
+        // lifecycle) replace the transient job view.
+        await loadDisksPage();
+    }
+}
+
+async function cancelDiskJob(diskId) {
+    try {
+        await api.cancelDiskJob(diskId);
+        showAlert('Cancellation requested', 'info');
+    } catch (error) {
+        showAlert('Failed: ' + error.message, 'error');
+    }
+}
+
+// ── Test / Wipe dialogs ──────────────────────────────────────
+
+let diskActionId = null;
+
+function diskById(id) {
+    return disks.find(d => d.id === id);
+}
+
+function estimateTestHours(sizeBytes, twoPattern) {
+    // ~4x (2 patterns x write+verify) or ~2x capacity at a healthy 150 MB/s.
+    const passes = twoPattern ? 4 : 2;
+    const seconds = (sizeBytes * passes) / 150e6;
+    if (seconds < 3600) return `${Math.max(1, Math.round(seconds / 60))} min`;
+    return `${(seconds / 3600).toFixed(1)} h`;
+}
+
+function openDiskTestModal(diskId) {
+    const disk = diskById(diskId);
+    if (!disk) return;
+    diskActionId = diskId;
+    const isHdd = disk.disk_type === 'hdd';
+    document.getElementById('disk-test-modal-title').textContent = `Test ${disk.device_name || 'disk'}`;
+    document.getElementById('disk-test-info').innerHTML =
+        `<strong>${escapeHtml(disk.device_name || disk.model || 'Disk')}</strong> — ` +
+        `${formatBytes(disk.size_bytes)} ${escapeHtml(disk.disk_type)}. ` +
+        `<span class="text-danger">Destructive: all data on the disk is overwritten.</span>`;
+    document.getElementById('disk-test-hdd-options').style.display = isHdd ? '' : 'none';
+    document.getElementById('disk-test-flash-options').style.display = isHdd ? 'none' : '';
+    const retain = document.getElementById('disk-test-retain');
+    retain.checked = true;
+    updateTestEstimate();
+    showModal('disk-test-modal');
+}
+
+function updateTestEstimate() {
+    const disk = diskById(diskActionId);
+    const el = document.getElementById('disk-test-estimate');
+    if (!disk || !el) return;
+    if (disk.disk_type === 'hdd') {
+        const twoPattern = document.getElementById('disk-test-two-pattern').checked;
+        el.textContent = twoPattern
+            ? `Estimated duration: ~${estimateTestHours(disk.size_bytes, true)} (write + verify, 0x55 then 0xAA).`
+            : `Estimated duration: ~${estimateTestHours(disk.size_bytes, false)} (write + verify, 0x55 only).`;
+    } else {
+        el.textContent = 'SMART health check and lifecycle-used extraction only — completes in seconds.';
+    }
+}
+
+function hideDiskTestModal() {
+    hideModal('disk-test-modal');
+    diskActionId = null;
+}
+
+async function startDiskTest() {
+    if (diskActionId == null) return;
+    const twoPattern = document.getElementById('disk-test-two-pattern').checked;
+    const retain = document.getElementById('disk-test-retain').checked;
+    const diskId = diskActionId;
+    hideDiskTestModal();
+    try {
+        await api.testDisk(diskId, { twoPattern, retainKnowledge: retain });
+        showAlert('Disk test started — watch progress on the disks table or in Activity', 'success');
+        await loadDisksPage();
+    } catch (error) {
+        showAlert('Failed: ' + error.message, 'error');
+    }
+}
+
+function openDiskWipeModal(diskId) {
+    const disk = diskById(diskId);
+    if (!disk) return;
+    diskActionId = diskId;
+    document.getElementById('disk-wipe-modal-title').textContent = `Wipe ${disk.device_name || 'disk'}`;
+    document.getElementById('disk-wipe-info').innerHTML =
+        `<strong>${escapeHtml(disk.device_name || disk.model || 'Disk')}</strong> — ` +
+        `${formatBytes(disk.size_bytes)} ${escapeHtml(disk.disk_type)}.<br>` +
+        `<span class="text-danger">Disposal wipe: native erase where supported, then sampled ` +
+        `verification reports whether any residual data was found. All data is destroyed.</span>`;
+    document.getElementById('disk-wipe-retain').checked = false;
+    showModal('disk-wipe-modal');
+}
+
+function hideDiskWipeModal() {
+    hideModal('disk-wipe-modal');
+    diskActionId = null;
+}
+
+async function startDiskWipe() {
+    if (diskActionId == null) return;
+    const retain = document.getElementById('disk-wipe-retain').checked;
+    const diskId = diskActionId;
+    hideDiskWipeModal();
+    try {
+        await api.secureWipeDisk(diskId, { retainKnowledge: retain });
+        showAlert('Disk wipe started — watch progress on the disks table or in Activity', 'success');
+        await loadDisksPage();
+    } catch (error) {
+        showAlert('Failed: ' + error.message, 'error');
+    }
 }
 
 function updatePartitionButton() {

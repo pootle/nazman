@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .managers.disk_manager import DiskManager
+from .managers.disk_jobs import DiskJobManager
 from .managers.zfs_manager import ZfsManager
 from .managers.nfs_manager import NfsManager
 from .managers.smb_manager import SmbManager
@@ -51,6 +52,7 @@ class Container:
     watch: DiskWatchManager
     destruction: DestructionService
     disk_view: DiskViewService
+    disk_jobs: DiskJobManager
     system_restore: SystemRestoreService
     backup_groups: BackupGroupService
     task_status: TaskStatusService
@@ -75,6 +77,7 @@ def build_container() -> Container:
     destruction = DestructionService(zfs=zfs, nfs=nfs, smb=smb)
     watch = DiskWatchManager()
     disk_view = DiskViewService(disk=disk, zfs=zfs, zfs_backup=zfs_backup, watch=watch)
+    disk_jobs = DiskJobManager(disk=disk)
     system_restore = SystemRestoreService(
         disk=disk, zfs=zfs, zfs_backup=zfs_backup, backup=backup, scheduler=scheduler,
     )
@@ -83,6 +86,7 @@ def build_container() -> Container:
     )
     task_status = TaskStatusService(
         backup_groups=backup_groups, system_restore=system_restore, scheduler=scheduler,
+        disk_jobs=disk_jobs,
     )
 
     _register_backup_jobs(scheduler, backup_groups)
@@ -102,6 +106,7 @@ def build_container() -> Container:
         watch=watch,
         destruction=destruction,
         disk_view=disk_view,
+        disk_jobs=disk_jobs,
         system_restore=system_restore,
         backup_groups=backup_groups,
         task_status=task_status,
@@ -197,6 +202,10 @@ def get_destruction_service() -> DestructionService:
 
 def get_disk_view_service() -> DiskViewService:
     return get_container().disk_view
+
+
+def get_disk_job_manager() -> DiskJobManager:
+    return get_container().disk_jobs
 
 
 def get_system_restore_service() -> SystemRestoreService:

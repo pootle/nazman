@@ -45,6 +45,22 @@ async def test_active_tasks_composes_all_sources(db_session):
 
 
 @pytest.mark.asyncio
+async def test_active_tasks_includes_disk_jobs(db_session):
+    disk_jobs = MagicMock()
+    disk_jobs.active_jobs = MagicMock(return_value=[{
+        "kind": "disk", "id": 3, "label": "Wipe sdc", "progress_pct": 42,
+        "started_at": None, "detail": "erasing", "link": "/disks",
+    }])
+    svc = TaskStatusService(
+        backup_groups=MagicMock(list_sessions=AsyncMock(return_value=[])),
+        system_restore=None, scheduler=MagicMock(), disk_jobs=disk_jobs)
+    tasks = await svc.active_tasks(db_session)
+    assert [t["kind"] for t in tasks] == ["disk"]
+    assert tasks[0]["label"] == "Wipe sdc"
+    assert tasks[0]["link"] == "/disks"
+
+
+@pytest.mark.asyncio
 async def test_active_tasks_empty_when_idle(db_session):
     backup_groups = MagicMock()
     backup_groups.list_sessions = AsyncMock(return_value=[{"id": 9, "status": "success"}])
