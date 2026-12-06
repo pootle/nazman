@@ -16,7 +16,7 @@ def _mk_rec(disk_id=1, **kw):
     rec.fs_uuid = kw.pop("fs_uuid", "uuid-1")
     rec.mount_point = kw.pop("mount_point", "/mnt/backup/uuid-1")
     rec.partition_number = kw.pop("partition_number", 1)
-    rec.disk = MagicMock(by_id=kw.pop("by_id", "/dev/disk/by-id/usb-X-0:0"))
+    rec.disk_by_id = kw.pop("by_id", "/dev/disk/by-id/usb-X-0:0")
     return rec
 
 
@@ -122,6 +122,49 @@ async def test_states_pruned_for_undeclared_disks():
     watch._states = {1: PRESENT, 2: OFFLINE}
     await _run_tick(watch, [], [])
     assert watch._states == {}
+
+
+@pytest.mark.asyncio
+async def test_watch_survives_session_close(db_engine):
+    """Regression: rows must be snapshotted inside the session.
+
+    ``get_db_context`` commits (which expires every loaded instance) and
+    closes (which detaches them) before the watcher's loop reads the
+    results; touching an ORM object after that raises DetachedInstanceError.
+    The fake db in the tests above cannot catch this, so drive a real one
+    with the same commit-on-exit, close-always semantics as production.
+    """
+    from nazman.models.backup_zfs import BackupDisk
+    from nazman.models.disk import Disk
+    from sqlalchemy.orm import sessionmaker
+
+    LiveSession = sessionmaker(bind=db_engine)  # expire_on_commit=True, as in prod
+    with LiveSession() as seed:
+        disk = Disk(by_id="/dev/disk/by-id/usb-REG-0:0", model="M", serial="S",
+                    size_bytes=1000, disk_type="hdd")
+        seed.add(disk)
+        seed.commit()
+        seed.add(BackupDisk(disk_id=disk.id, mount_point="/mnt/backup/reg-1",
+                            fs_uuid="reg-1", partition_number=1, label="offsite-1"))
+        seed.commit()
+
+    @contextlib.contextmanager
+    def live_db_context():
+        session = LiveSession()
+        try:
+            yield session
+            session.commit()
+        finally:
+            session.close()
+
+    watch = DiskWatchManager()
+    with patch("nazman.managers.disk_watch_manager.get_db_context", live_db_context), \
+         patch("nazman.managers.disk_watch_manager.os.path.exists", return_value=False), \
+         patch("nazman.managers.disk_watch_manager.resolve_usb_by_id", return_value=None):
+        await watch._watch_backup_disks()
+
+    assert watch._states == {1: OFFLINE}
+    assert watch.recent_events() == []
 
 
 @pytest.mark.asyncio

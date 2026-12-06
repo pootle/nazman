@@ -26,6 +26,7 @@ import logging
 import os
 import re
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -70,6 +71,26 @@ _EVENT_DETAILS = {
     "changed": "the filesystem UUID no longer matches the declared volume",
     "restored": "the declared volume is present again",
 }
+
+
+@dataclass(frozen=True)
+class _BackupDiskView:
+    """Plain snapshot of a declared backup disk.
+
+    The watcher keeps its observations between ticks; ORM instances cannot
+    outlive the session that loaded them (the context manager commits,
+    which expires them, and closes, which detaches them), so every field
+    the loop touches is copied out inside the session.
+    """
+
+    id: int
+    disk_id: int
+    backup_set_id: Optional[int]
+    label: Optional[str]
+    fs_uuid: Optional[str]
+    mount_point: str
+    partition_number: Optional[int]
+    disk_by_id: Optional[str]
 
 
 def spindown_value(minutes: int) -> int:
@@ -162,8 +183,21 @@ class DiskWatchManager:
     async def _watch_backup_disks(self) -> None:
         with get_db_context() as db:
             recs = db.query(BackupDisk).order_by(BackupDisk.id).all()
+            views = [
+                _BackupDiskView(
+                    id=r.id,
+                    disk_id=r.disk_id,
+                    backup_set_id=r.backup_set_id,
+                    label=r.label,
+                    fs_uuid=r.fs_uuid,
+                    mount_point=r.mount_point,
+                    partition_number=r.partition_number,
+                    disk_by_id=r.disk.by_id if r.disk else None,
+                )
+                for r in recs
+            ]
         live_ids = set()
-        for rec in recs:
+        for rec in views:
             live_ids.add(rec.id)
             prev = self._states.get(rec.id)
             state = await self._probe_presence(rec, verify_uuid=prev is None or prev == OFFLINE)
@@ -174,7 +208,7 @@ class DiskWatchManager:
             if disk_id not in live_ids:
                 del self._states[disk_id]
 
-    async def _probe_presence(self, rec: BackupDisk, verify_uuid: bool) -> str:
+    async def _probe_presence(self, rec: _BackupDiskView, verify_uuid: bool) -> str:
         """Where is the declared volume right now, without waking anything?
 
         ``verify_uuid`` reads the filesystem UUID with blkid, which spins up a
@@ -192,14 +226,14 @@ class DiskWatchManager:
         current = await self._fs_uuid(dev)
         return PRESENT if current == rec.fs_uuid else MISMATCH
 
-    def _dev_path(self, rec: BackupDisk) -> Optional[str]:
+    def _dev_path(self, rec: _BackupDiskView) -> Optional[str]:
         """Current device path of the declared volume (port-move aware)."""
-        if not rec.disk or not rec.disk.by_id:
+        if not rec.disk_by_id:
             return None
-        dev = partition_by_id(rec.disk.by_id, rec.partition_number or 1)
+        dev = partition_by_id(rec.disk_by_id, rec.partition_number or 1)
         if dev and os.path.exists(dev):
             return dev
-        alt = resolve_usb_by_id(rec.disk.by_id)
+        alt = resolve_usb_by_id(rec.disk_by_id)
         if alt:
             alt_dev = partition_by_id(alt, rec.partition_number or 1)
             if alt_dev and os.path.exists(alt_dev):
@@ -219,7 +253,7 @@ class DiskWatchManager:
         value = out.strip()
         return value or None
 
-    def _record_transition(self, rec: BackupDisk, prev: str, state: str) -> None:
+    def _record_transition(self, rec: _BackupDiskView, prev: str, state: str) -> None:
         kind = _TRANSITION_KINDS.get((prev, state))
         if kind is None:
             return
