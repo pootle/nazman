@@ -87,6 +87,23 @@ def get_device_name(disk: Any) -> Optional[str]:
     return entry["device_name"] if entry else None
 
 
+def sysfs_device_size(device_name: str) -> Optional[int]:
+    """Exact device size in bytes from sysfs, or None when unknown.
+
+    ``/sys/block/<name>/size`` is the kernel's sector count and is always in
+    512-byte units regardless of the device's logical block size — the same
+    value the BLKGETSIZE64 ioctl reports.  Unlike ``lsblk``'s human-readable
+    SIZE column it loses nothing to rounding, so it is the authoritative
+    figure for whole-surface work.
+    """
+    try:
+        with open(f"/sys/block/{device_name}/size") as fh:
+            sectors = int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+    return sectors * 512
+
+
 def resolve_by_id(device_name: str) -> Optional[str]:
     """Resolve the canonical /dev/disk/by-id path for a kernel device name.
 
@@ -276,7 +293,7 @@ async def read_slot_uuids(disk_paths: List[str]) -> Dict[str, Dict[str, Any]]:
         return {}
 
     stdout, _, rc = await run_command(
-        ["lsblk", "-J", "-o", "NAME,TYPE,PARTLABEL,PARTUUID,SIZE"],
+        ["lsblk", "-J", "-b", "-o", "NAME,TYPE,PARTLABEL,PARTUUID,SIZE"],
         timeout=30,
         op="read",
         category="disk",

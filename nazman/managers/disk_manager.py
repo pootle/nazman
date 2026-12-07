@@ -11,6 +11,7 @@ from ..utils.devices import (
     resolve_by_id, get_device_path, get_device_name,
     read_slot_uuids, write_slot_uuid,
     os_disk_names, refresh_device_map, MMC_SUBDEVICE_RE,
+    sysfs_device_size,
 )
 from ..utils.sizes import parse_size_to_bytes
 from ..utils.exceptions import DiskError, DiskNotFoundError
@@ -78,13 +79,15 @@ class DiskManager:
                 if MMC_SUBDEVICE_RE.match(device_name):
                     continue
 
+                exact_size = sysfs_device_size(device_name)
                 disk_info = {
                     "device_name": device_name,
                     "device_path": f"/dev/{device_name}",
                     "by_id": resolve_by_id(device_name),
                     "model": device.get("model", "").strip() if device.get("model") else None,
                     "serial": device.get("serial", "").strip() if device.get("serial") else None,
-                    "size_bytes": parse_size_to_bytes(device.get("size", "0")),
+                    "size_bytes": exact_size if exact_size is not None
+                        else parse_size_to_bytes(device.get("size", "0")),
                     "disk_type": self._determine_disk_type(device),
                     "rotation_speed": device.get("rota"),
                     "is_os_disk": device_name in os_names,
