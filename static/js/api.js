@@ -609,11 +609,6 @@ class NasManAPI {
     }
 
     _showLoginModal() {
-        if (this._loginActive) {
-            return;
-        }
-        this._loginActive = true;
-
         const modal = document.getElementById('login-modal');
         const password = document.getElementById('login-password');
         const errorEl = document.getElementById('login-error');
@@ -622,6 +617,13 @@ class NasManAPI {
         if (!modal || !password || !loginBtn) {
             return;
         }
+        // Re-show even when a previous display is still flagged active:
+        // queued requests are waiting on a login, and a modal hidden by
+        // some other path can never deliver it.
+        if (this._loginActive && modal.style.display !== 'none') {
+            return;
+        }
+        this._loginActive = true;
 
         const hideError = () => { if (errorEl) errorEl.style.display = 'none'; };
 

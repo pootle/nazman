@@ -299,19 +299,24 @@ function hideModal(modalId) {
     }
 }
 
-// Event listeners for modals
+// Event listeners for modals. The login modal is exempt: dismissing it
+// without signing in would leave every in-flight API request parked on a
+// login the hidden modal can no longer deliver, so buttons would appear
+// dead (each click 401s and silently hangs).
 document.addEventListener('click', function(e) {
-    if (e.target.classList.contains('modal')) {
+    if (e.target.classList.contains('modal') && e.target.id !== 'login-modal') {
         e.target.style.display = 'none';
     }
 });
 
 // Keyboard shortcuts
 document.addEventListener('keydown', function(e) {
-    // Escape key closes modals
+    // Escape key closes modals (except the login modal — see above)
     if (e.key === 'Escape') {
         document.querySelectorAll('.modal').forEach(modal => {
-            modal.style.display = 'none';
+            if (modal.id !== 'login-modal') {
+                modal.style.display = 'none';
+            }
         });
     }
     
