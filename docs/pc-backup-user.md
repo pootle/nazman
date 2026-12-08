@@ -5,6 +5,10 @@ log in to the server (NAZMan) — your administrator gives you a small script, a
 you run it on your machine. It copies your files over the network to a private
 backup folder on the server, and it can do so automatically on a schedule.
 
+> **Info:** Backing up a **Windows 11** PC instead? Use the Windows guide:
+> [`/pc-backup-guide-windows`](/pc-backup-guide-windows). Everything after
+> "save the script" is otherwise the same.
+
 > **Info:** Your backup is private to you. Each person and each machine has their
 > own backup folder on the server.
 

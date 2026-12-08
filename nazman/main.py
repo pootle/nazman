@@ -204,21 +204,36 @@ async def restore_page(request: Request):
     return templates.TemplateResponse(request, "restore.html")
 
 
-@app.get("/pc-backup-guide", response_class=HTMLResponse)
-async def pc_backup_guide_page(request: Request):
-    """Standalone PC backup guide for PC users.
+def _pc_backup_guide_page(request: Request, slug: str, title: str):
+    """Render a standalone PC backup guide.
 
     Deliberately does not extend base.html: the audience has no NAZMan
     account, so the page must not carry the app shell or its login gate.
     """
-    source = load_guide_md("pc-backup-user")
+    source = load_guide_md(slug)
     if source is None:
         from fastapi import HTTPException
         raise HTTPException(status_code=404, detail="Guide page not found")
     return templates.TemplateResponse(request, "pc_backup_guide.html", {
-        "title": "Back Up Your PC (Ubuntu)",
+        "title": title,
         "content": render_guide_md(source),
     })
+
+
+@app.get("/pc-backup-guide", response_class=HTMLResponse)
+async def pc_backup_guide_page(request: Request):
+    """Standalone PC backup guide for PC users (Ubuntu/Linux)."""
+    return _pc_backup_guide_page(
+        request, "pc-backup-user", "Back Up Your PC (Ubuntu)"
+    )
+
+
+@app.get("/pc-backup-guide-windows", response_class=HTMLResponse)
+async def pc_backup_guide_windows_page(request: Request):
+    """Standalone PC backup guide for Windows 11 users (see above)."""
+    return _pc_backup_guide_page(
+        request, "pc-backup-user-windows", "Back Up Your PC (Windows 11)"
+    )
 
 
 @app.get("/settings", response_class=HTMLResponse)

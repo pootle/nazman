@@ -229,6 +229,44 @@ def test_migrate_backup_tables_idempotent_and_missing_tables_ok(tmp_path):
     assert not inspect(engine).has_table("backup_runs")
 
 
+def test_migrate_backup_tables_adds_pc_backup_platform_columns(tmp_path):
+    """A pre-platform pc_backup_entries table gains platform + SMB account columns."""
+    engine = _engine(tmp_path)
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE pc_backup_entries ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "name VARCHAR NOT NULL, username VARCHAR NOT NULL,"
+            "pc_label VARCHAR NOT NULL, dataset VARCHAR NOT NULL UNIQUE,"
+            "parent_dataset VARCHAR NOT NULL, client_spec VARCHAR NOT NULL DEFAULT '*', "
+            "token VARCHAR NOT NULL UNIQUE, snapshot_on_finish BOOLEAN DEFAULT 1, "
+            "retention INTEGER DEFAULT 72, created_at DATETIME, updated_at DATETIME, "
+            "last_seen_at DATETIME, last_bytes BIGINT, last_status VARCHAR, "
+            "last_error VARCHAR)"
+        ))
+        conn.execute(text(
+            "INSERT INTO pc_backup_entries "
+            "(name, username, pc_label, dataset, parent_dataset, client_spec, token) "
+            "VALUES ('alice-laptop', 'alice', 'laptop', "
+            "'tank/userbackups/alice/laptop', 'tank/userbackups', '*', 'tok')"
+        ))
+
+    engine2 = _engine(tmp_path)
+    with engine2.connect() as conn:
+        migrate_backup_tables(engine2, conn)
+        cols = {c["name"] for c in inspect(engine2).get_columns("pc_backup_entries")}
+        row = conn.execute(text(
+            "SELECT name, platform, smb_user, smb_password FROM pc_backup_entries"
+        )).fetchone()
+
+    assert {"platform", "smb_user", "smb_password"} <= cols
+    assert row is not None
+    assert row.name == "alice-laptop"
+    assert row.platform == "linux"
+    assert row.smb_user is None
+    assert row.smb_password is None
+
+
 def _seed_legacy_backup_state(conn):
     """A pre-upgrade database: schedules, disks, runs and their cron jobs."""
     conn.execute(text(

@@ -113,6 +113,16 @@ class SmbManager:
         name = re.sub(r"[^a-z0-9_]", "_", base)
         return name.strip("_") or "share"
 
+    @staticmethod
+    def share_name_for_pc(username: str, pc_label: str) -> str:
+        """Share name for a PC backup entry: user and PC label joined.
+
+        Neither component is unique on its own (two people can each have a
+        "laptop"), so PC backup shares always combine both.
+        """
+        name = re.sub(r"[^a-z0-9_]", "_", f"{username}_{pc_label}".lower())
+        return name.strip("_") or "share"
+
     # -- config path (test override) ---------------------------------------
 
     def conf_path(self) -> str:
@@ -130,7 +140,7 @@ class SmbManager:
 
     @staticmethod
     def _split_sections(text: str) -> List[Dict[str, Any]]:
-        """Parse smb.conf into a list of ``{name, options:[(k,v),...]}``."""
+        """Parse smb.conf into a list of ``{name, options:[(k,v),...], raw_lines}``."""
         sections: List[Dict[str, Any]] = []
         current: Optional[Dict[str, Any]] = None
         for raw in text.splitlines():
@@ -139,19 +149,23 @@ class SmbManager:
                 continue
             m = re.match(r"^\[([^\]]+)\]$", line)
             if m:
-                current = {"name": m.group(1), "options": []}
+                # The header line is part of the raw text so kept sections can
+                # be re-emitted byte-for-byte by _rewrite_region.
+                current = {"name": m.group(1), "options": [], "raw_lines": [raw]}
                 sections.append(current)
                 continue
-            if current is not None and "=" in line:
-                key, _, value = line.partition("=")
-                current["options"].append((key.strip().lower(), value.strip()))
+            if current is not None:
+                current["raw_lines"].append(raw)
+                if "=" in line:
+                    key, _, value = line.partition("=")
+                    current["options"].append((key.strip().lower(), value.strip()))
         return sections
 
     @staticmethod
     def _section_to_meta(section: Dict[str, Any]) -> Dict[str, Any]:
         opts = dict(section["options"])
         dataset_name = _normalize_dataset_name(opts.get("path", ""))
-        enabled = opts.get("enabled", "yes").lower() != "no" and \
+        enabled = opts.get("available", "yes").lower() != "no" and \
             opts.get("guest ok", "no").lower() == "yes"
         return {
             "name": section["name"],
@@ -161,6 +175,8 @@ class SmbManager:
             "read_only": opts.get("read only", "no").lower() == "yes",
             "guest_ok": opts.get("guest ok", "no").lower() == "yes",
             "enabled": enabled,
+            "valid_users": opts.get("valid users"),
+            "raw": "\n".join(section.get("raw_lines", [])),
         }
 
     def _managed_shares(self, path: str) -> List[Dict[str, Any]]:
@@ -184,19 +200,30 @@ class SmbManager:
     # -- rendering ----------------------------------------------------------
 
     @staticmethod
-    def _render_share_block(dataset_name: str, read_only: bool, enabled: bool) -> str:
-        share_name = SmbManager.share_name_for(dataset_name)
-        return (
-            f"[{share_name}]\n"
+    def _render_share_block(dataset_name: str, read_only: bool, enabled: bool,
+                            share_name: Optional[str] = None,
+                            valid_users: Optional[str] = None) -> str:
+        name = share_name or SmbManager.share_name_for(dataset_name)
+        block = (
+            f"[{name}]\n"
             f"\tpath = /{_normalize_dataset_name(dataset_name)}\n"
             f"\tread only = {'yes' if read_only else 'no'}\n"
             f"\tguest ok = yes\n"
             f"\tpublic = yes\n"
             f"\tbrowseable = yes\n"
-            f"\tenabled = {'yes' if enabled else 'no'}\n"
+            # 'available' is the real Samba switch; an unknown 'enabled'
+            # parameter would be ignored and a disabled share would stay
+            # accessible.
+            f"\tavailable = {'yes' if enabled else 'no'}\n"
             f"\tforce user = {ANON_USER}\n"
             f"\tforce group = {ANON_USER}\n"
         )
+        # With valid users set, guest and unknown accounts are refused even
+        # though the share stays guest-ok for listing purposes; Windows
+        # clients authenticate with the entry's dedicated Samba account.
+        if valid_users:
+            block += f"\tvalid users = {valid_users}\n"
+        return block
 
     @staticmethod
     def _block_dataset(block: str) -> Optional[str]:
@@ -230,8 +257,10 @@ class SmbManager:
 
         replace_ds = self._block_dataset(set_block) if set_block else None
 
-        # Existing managed datasets (excluding any we are replacing/removing).
-        keep_datasets: List[str] = []
+        # Existing managed shares (excluding any we are replacing/removing),
+        # kept as their exact section text so per-share details (explicit share
+        # names, valid users) survive an unrelated rewrite untouched.
+        kept_blocks: List[str] = []
         if start is not None and end is not None and end > start + 1:
             for meta in self._managed_shares(path):
                 ds = meta["dataset_name"]
@@ -241,9 +270,9 @@ class SmbManager:
                     continue
                 if remove_dataset is not None and ds == remove_dataset:
                     continue
-                keep_datasets.append(ds)
+                kept_blocks.append(meta["raw"])
 
-        blocks = [self._render_share_block(ds, False, True) for ds in keep_datasets]
+        blocks = [raw + "\n" for raw in kept_blocks]
         if set_block is not None:
             blocks.append(set_block)
 
@@ -268,8 +297,15 @@ class SmbManager:
     # -- CRUD --------------------------------------------------------------
 
     async def set_share(self, db: Session, dataset_name: str,
-                        read_only: bool = False, enabled: bool = True) -> Dict[str, Any]:
-        """Create or update an SMB share for a dataset."""
+                        read_only: bool = False, enabled: bool = True,
+                        share_name: Optional[str] = None,
+                        valid_users: Optional[str] = None) -> Dict[str, Any]:
+        """Create or update an SMB share for a dataset.
+
+        ``share_name`` overrides the basename-derived name (PC backup entries
+        need ``<user>_<pc>``); ``valid_users`` restricts the share to one or
+        more Samba accounts.
+        """
         if not await self._dataset_exists(dataset_name):
             raise ValidationError(f"Dataset '{dataset_name}' not found")
 
@@ -289,13 +325,16 @@ class SmbManager:
 
         self._rewrite_region(
             self.conf_path(),
-            set_block=self._render_share_block(dataset_name, read_only, enabled),
+            set_block=self._render_share_block(
+                dataset_name, read_only, enabled,
+                share_name=share_name, valid_users=valid_users,
+            ),
         )
         await self._reload()
 
         return {
             "dataset_name": dataset_name,
-            "share_name": self.share_name_for(dataset_name),
+            "share_name": share_name or self.share_name_for(dataset_name),
             "share_path": f"/{dataset_name}",
             "read_only": read_only,
             "enabled": enabled,
@@ -358,3 +397,53 @@ class SmbManager:
     @staticmethod
     async def _ensure_anon_user() -> None:
         await provisioning.ensure_anon_user()
+
+    # -- per-entry Samba accounts (PC backups) ------------------------------
+
+    async def ensure_user(self, username: str, password: str) -> None:
+        """Idempotently create a Samba-only account and set its password.
+
+        The default passdb backend requires the account to exist in the system
+        password file, so a locked, no-login system user is created first --
+        the same pattern as the shared anonymous identity.  File ownership is
+        unaffected: shares force the anon user regardless of who authenticates.
+        """
+        _, _, rc = await run_command(
+            ["getent", "passwd", username], timeout=10, check=False,
+        )
+        if rc != 0:
+            await run_command(
+                [
+                    "useradd", "-r", "-M",
+                    "-s", "/usr/sbin/nologin",
+                    "-d", "/var/lib/nfs",
+                    username,
+                ],
+                timeout=30, op="write", category="smb",
+            )
+        _, stderr, rc = await run_command(
+            ["smbpasswd", "-s", "-a", username],
+            timeout=30, check=False,
+            input=f"{password}\n{password}\n",
+            op="write", category="smb",
+        )
+        if rc != 0:
+            raise SmbError(
+                f"Failed to set the Samba password for '{username}': "
+                f"{stderr.strip()}"
+            )
+
+    async def delete_user(self, username: str) -> None:
+        """Remove a per-entry Samba account, system user included."""
+        _, stderr, rc = await run_command(
+            ["smbpasswd", "-x", username], timeout=30, check=False,
+            op="write", category="smb",
+        )
+        if rc != 0:
+            raise SmbError(
+                f"Failed to remove Samba user '{username}': {stderr.strip()}"
+            )
+        await run_command(
+            ["userdel", username], timeout=30, check=False,
+            op="write", category="smb",
+        )

@@ -10,10 +10,13 @@ def _utcnow() -> datetime:
 class PcBackupEntry(Base):
     """A PC/laptop backing up its files to a dedicated dataset.
 
-    Each entry provisions one ZFS dataset (``<parent>/<user>/<pc>``) with its own
-    NFS export and records the heartbeat state the client backup script reports
-    back.  ZFS remains the source of truth for the dataset, its snapshots and the
-    NFS export; only this metadata and the heartbeat live in the database.
+    Each entry provisions one ZFS dataset (``<parent>/<user>/<pc>``) with its
+    own network share and records the heartbeat state the client backup script
+    reports back.  Linux entries use an NFS export; Windows entries use an SMB
+    share restricted to a per-entry Samba account (``smb_user``/``smb_password``,
+    baked into the generated script like the heartbeat token).  ZFS remains the
+    source of truth for the dataset and its snapshots; only this metadata, the
+    share credentials and the heartbeat live in the database.
     """
     __tablename__ = "pc_backup_entries"
 
@@ -23,8 +26,11 @@ class PcBackupEntry(Base):
     pc_label = Column(String, nullable=False)
     dataset = Column(String, nullable=False, unique=True)
     parent_dataset = Column(String, nullable=False)
+    platform = Column(String, nullable=False, default="linux")
     client_spec = Column(String, nullable=False, default="*")
     token = Column(String, nullable=False, unique=True, index=True)
+    smb_user = Column(String, nullable=True)
+    smb_password = Column(String, nullable=True)
     snapshot_on_finish = Column(Boolean, default=True)
     retention = Column(Integer, default=72)
     created_at = Column(DateTime, default=_utcnow)

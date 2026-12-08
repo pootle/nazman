@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 
 import pytest
@@ -6,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from nazman.models.backup_zfs import BackupGroup, BackupGroupDataset
 from nazman.models.pc_backup import PcBackupEntry
 from nazman.services.pc_backup_service import PcBackupService
-from nazman.utils.exceptions import NfsError, NotFoundError, ValidationError
+from nazman.utils.exceptions import NfsError, NotFoundError, SmbError, ValidationError
 from nazman.wiring import get_pc_backup_service
 
 from tests.conftest import override_manager
@@ -14,11 +15,12 @@ from tests.conftest import override_manager
 RUN_ZFS = "nazman.services.pc_backup_service.run_zfs"
 
 
-def _service(zfs=None, nfs=None, snapshot=None):
+def _service(zfs=None, nfs=None, snapshot=None, smb=None):
     return PcBackupService(
         zfs=zfs if zfs is not None else AsyncMock(),
         nfs=nfs if nfs is not None else AsyncMock(),
         snapshot=snapshot if snapshot is not None else AsyncMock(),
+        smb=smb if smb is not None else AsyncMock(),
     )
 
 
@@ -63,10 +65,11 @@ async def test_create_entry_provisions_parent_child_and_export(db_session):
     assert entry.token
     assert entry.client_spec == "*"
 
-    # Parent first (relative to the pool), then the child dataset.
-    assert zfs.create_dataset.await_count == 2
-    parent_call, child_call = zfs.create_dataset.await_args_list
+    # Every missing level top-down: parent, per-user intermediate, leaf.
+    assert zfs.create_dataset.await_count == 3
+    parent_call, user_call, child_call = zfs.create_dataset.await_args_list
     assert parent_call.args[1:3] == ("userbackups", "tank")
+    assert user_call.args[1:3] == ("userbackups/alice", "tank")
     assert child_call.args[1:3] == ("userbackups/alice/laptop", "tank")
 
     nfs.set_export.assert_awaited_once()
@@ -93,6 +96,35 @@ async def test_create_entry_reuses_existing_datasets(db_session):
     zfs.create_dataset.assert_not_awaited()
     nfs.set_export.assert_awaited_once()
     assert entry.dataset == "tank/userbackups/alice/desktop"
+
+
+@pytest.mark.asyncio
+async def test_create_entry_creates_missing_user_level(db_session):
+    # Regression: zfs create refuses a dataset whose *direct* parent is
+    # missing, so the per-user level must be created between an existing
+    # parent and the leaf — not skipped.
+    zfs = AsyncMock()
+    zfs.dataset_exists = AsyncMock(
+        side_effect=lambda name: name == "tank/userbackups"
+    )
+    nfs = AsyncMock()
+    service = _service(zfs=zfs, nfs=nfs)
+
+    entry = await service.create_entry(
+        db_session,
+        name="alice-laptop",
+        username="alice",
+        pc_label="laptop",
+        parent_dataset="tank/userbackups",
+    )
+
+    assert entry.dataset == "tank/userbackups/alice/laptop"
+    # The existing parent is skipped; the user level and leaf are created,
+    # in that order.
+    assert zfs.create_dataset.await_count == 2
+    user_call, child_call = zfs.create_dataset.await_args_list
+    assert user_call.args[1:3] == ("userbackups/alice", "tank")
+    assert child_call.args[1:3] == ("userbackups/alice/laptop", "tank")
 
 
 @pytest.mark.asyncio
@@ -149,6 +181,150 @@ async def test_create_entry_cleans_up_child_when_export_fails(db_session):
     assert db_session.query(PcBackupEntry).count() == 0
 
 
+@pytest.mark.asyncio
+async def test_create_entry_rejects_unknown_platform(db_session):
+    service = _service()
+    with pytest.raises(ValidationError, match="Platform must be one of"):
+        await service.create_entry(
+            db_session,
+            name="alice-laptop",
+            username="alice",
+            pc_label="laptop",
+            parent_dataset="tank/userbackups",
+            platform="macos",
+        )
+
+
+def _windows_smb(shares=None):
+    smb = AsyncMock()
+    smb.is_server_present = MagicMock(return_value=True)
+    smb.list_shares = MagicMock(return_value=shares or [])
+    return smb
+
+
+@pytest.mark.asyncio
+async def test_create_entry_windows_provisions_share_and_account(db_session):
+    zfs = AsyncMock()
+    zfs.dataset_exists = AsyncMock(return_value=False)
+    nfs = AsyncMock()
+    smb = _windows_smb()
+    service = _service(zfs=zfs, nfs=nfs, smb=smb)
+
+    entry = await service.create_entry(
+        db_session,
+        name="alice-laptop",
+        username="alice",
+        pc_label="laptop",
+        parent_dataset="tank/userbackups",
+        platform="windows",
+    )
+
+    assert entry.platform == "windows"
+    assert entry.smb_user and entry.smb_user.startswith("pc-")
+    assert len(entry.smb_user) <= 30
+    assert entry.smb_password
+    nfs.set_export.assert_not_awaited()
+
+    smb.ensure_user.assert_awaited_once()
+    user_arg, password_arg = smb.ensure_user.await_args.args
+    assert user_arg == entry.smb_user
+    assert password_arg == entry.smb_password
+
+    smb.set_share.assert_awaited_once()
+    share_args = smb.set_share.await_args
+    assert share_args.args[1] == "tank/userbackups/alice/laptop"
+    assert share_args.kwargs["share_name"] == "alice_laptop"
+    assert share_args.kwargs["valid_users"] == entry.smb_user
+
+
+@pytest.mark.asyncio
+async def test_create_entry_windows_requires_samba(db_session):
+    zfs = AsyncMock()
+    smb = _windows_smb()
+    smb.is_server_present = MagicMock(return_value=False)
+    service = _service(zfs=zfs, smb=smb)
+
+    with pytest.raises(SmbError, match="Samba"):
+        await service.create_entry(
+            db_session,
+            name="alice-laptop",
+            username="alice",
+            pc_label="laptop",
+            parent_dataset="tank/userbackups",
+            platform="windows",
+        )
+
+    zfs.create_dataset.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_entry_windows_rejects_duplicate_user_pc(db_session):
+    _entry(db_session, platform="windows")
+    smb = _windows_smb()
+    service = _service(smb=smb)
+
+    with pytest.raises(ValidationError, match="already used"):
+        await service.create_entry(
+            db_session,
+            name="alice-laptop-2",
+            username="alice",
+            pc_label="laptop",
+            parent_dataset="tank/otherbackups",
+            platform="windows",
+        )
+    smb.ensure_user.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_entry_windows_rejects_share_name_taken_by_other_share(db_session):
+    smb = _windows_smb(shares=[{
+        "share_name": "alice_laptop",
+        "dataset_name": "tank/media",
+    }])
+    service = _service(smb=smb)
+
+    with pytest.raises(ValidationError, match="already used"):
+        await service.create_entry(
+            db_session,
+            name="alice-laptop",
+            username="alice",
+            pc_label="laptop",
+            parent_dataset="tank/userbackups",
+            platform="windows",
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_entry_windows_cleans_up_on_share_failure(db_session):
+    zfs = AsyncMock()
+    zfs.dataset_exists = AsyncMock(
+        side_effect=lambda name: name == "tank/userbackups"
+    )
+    smb = _windows_smb()
+    smb.set_share = AsyncMock(side_effect=SmbError("testparm rejected"))
+    service = _service(zfs=zfs, smb=smb)
+
+    with patch(RUN_ZFS, new_callable=AsyncMock) as run_zfs:
+        with pytest.raises(SmbError):
+            await service.create_entry(
+                db_session,
+                name="alice-laptop",
+                username="alice",
+                pc_label="laptop",
+                parent_dataset="tank/userbackups",
+                platform="windows",
+            )
+
+    # The child dataset is destroyed again and the Samba account removed;
+    # no share existed, so delete_share is not called.
+    destroys = [c for c in run_zfs.await_args_list if c.args[0] == "destroy"]
+    assert len(destroys) == 1
+    assert destroys[0].args[1:3] == ("-R", "tank/userbackups/alice/laptop")
+    smb.delete_user.assert_awaited_once()
+    smb.delete_share.assert_not_awaited()
+    assert db_session.query(PcBackupEntry).count() == 0
+
+
 # ── Service: delete ──────────────────────────────────────────────────────
 
 
@@ -188,6 +364,41 @@ async def test_delete_entry_missing_raises_not_found(db_session):
     service = _service()
     with pytest.raises(NotFoundError):
         await service.delete_entry(db_session, 999)
+
+
+@pytest.mark.asyncio
+async def test_delete_entry_windows_removes_share_and_account(db_session):
+    entry = _entry(
+        db_session,
+        platform="windows",
+        smb_user="pc-alice-laptop-a1b2c3",
+        smb_password="pw",
+    )
+    smb = AsyncMock()
+    nfs = AsyncMock()
+    service = _service(nfs=nfs, smb=smb)
+
+    with patch(RUN_ZFS, new_callable=AsyncMock):
+        result = await service.delete_entry(db_session, entry.id)
+
+    assert result == {"deleted": entry.id, "dataset_destroyed": False}
+    smb.delete_share.assert_awaited_once_with(db_session, entry.dataset)
+    smb.delete_user.assert_awaited_once_with("pc-alice-laptop-a1b2c3")
+    nfs.delete_export.assert_not_awaited()
+    assert db_session.get(PcBackupEntry, entry.id) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_entry_linux_ignores_smb(db_session):
+    entry = _entry(db_session)
+    smb = AsyncMock()
+    service = _service(smb=smb)
+
+    with patch(RUN_ZFS, new_callable=AsyncMock):
+        await service.delete_entry(db_session, entry.id)
+
+    smb.delete_share.assert_not_awaited()
+    smb.delete_user.assert_not_awaited()
 
 
 # ── Service: heartbeat + snapshots + retention ───────────────────────────
@@ -256,6 +467,59 @@ async def test_record_heartbeat_snapshot_failure_is_recorded_not_raised(db_sessi
 
 
 @pytest.mark.asyncio
+async def test_record_heartbeat_success_journals_notification(db_session):
+    entry = _entry(db_session)
+    snapshot = AsyncMock()
+    service = _service(snapshot=snapshot)
+
+    with patch(RUN_ZFS, new_callable=AsyncMock) as run_zfs:
+        run_zfs.return_value = ("", "", 0)
+        with patch("nazman.services.pc_backup_service.notification_store") as store:
+            await service.record_heartbeat(
+                db_session, entry, status="success", bytes_transferred=1234
+            )
+
+    store.add.assert_called_once()
+    kwargs = store.add.call_args.kwargs
+    assert kwargs["level"] == "success"
+    assert kwargs["bytes"] == 1234
+    assert entry.name in kwargs["message"]
+    assert kwargs["source"] == "pc-backup"
+
+
+@pytest.mark.asyncio
+async def test_record_heartbeat_snapshot_failure_noted_in_notification(db_session):
+    entry = _entry(db_session)
+    snapshot = AsyncMock()
+    snapshot.create_snapshot = AsyncMock(side_effect=RuntimeError("boom"))
+    service = _service(snapshot=snapshot)
+
+    with patch("nazman.services.pc_backup_service.notification_store") as store:
+        await service.record_heartbeat(db_session, entry, status="success")
+
+    kwargs = store.add.call_args.kwargs
+    assert kwargs["level"] == "success"
+    assert "snapshot failed" in kwargs["message"]
+
+
+@pytest.mark.asyncio
+async def test_record_heartbeat_error_journals_notification(db_session):
+    entry = _entry(db_session)
+    snapshot = AsyncMock()
+    service = _service(snapshot=snapshot)
+
+    with patch("nazman.services.pc_backup_service.notification_store") as store:
+        await service.record_heartbeat(
+            db_session, entry, status="error", error="rsync failed"
+        )
+
+    store.add.assert_called_once()
+    kwargs = store.add.call_args.kwargs
+    assert kwargs["level"] == "error"
+    assert "rsync failed" in kwargs["message"]
+
+
+@pytest.mark.asyncio
 async def test_retention_prunes_only_old_auto_snapshots(db_session):
     ds = "tank/userbackups/alice/laptop"
     listing = "\n".join([
@@ -307,6 +571,93 @@ def test_rendered_script_is_valid_bash(db_session, tmp_path):
         ["bash", "-n", str(path)], capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_render_windows_script_substitutes_all_placeholders(db_session):
+    entry = _entry(
+        db_session,
+        name="O'Brien's-laptop",
+        platform="windows",
+        smb_user="pc-alice-laptop-a1b2c3",
+        smb_password="pw123",
+    )
+    service = _service()
+
+    script = service.render_script(
+        entry, nas_host="10.0.0.5", server_url="http://10.0.0.5:8080"
+    )
+
+    assert "@@" not in script
+    assert entry.token in script
+    assert "10.0.0.5" in script
+    assert "/api/pc-backups/heartbeat" in script
+    # Single quotes are doubled for PowerShell single-quoted strings.
+    assert "O''Brien''s-laptop" in script
+    assert "$ShareName   = 'alice_laptop'" in script
+    assert "$SmbUser     = 'pc-alice-laptop-a1b2c3'" in script
+    assert "$SmbPassword = 'pw123'" in script
+    for needle in ("robocopy", "Invoke-RestMethod", "Register-ScheduledTask",
+                   "net use", "--install-scheduler", "--install-shortcut",
+                   "--remove-shortcut", "Show-Toast",
+                   "Windows.UI.Notifications", "Start Menu", "WScript.Shell"):
+        assert needle in script, needle
+    # One toast per run lifecycle point: start, connect failure, copy
+    # failure, success.
+    assert script.count("Show-Toast '") == 4
+    assert "rsync" not in script
+
+
+def test_rendered_windows_script_is_valid_powershell(db_session, tmp_path):
+    pwsh = shutil.which("pwsh")
+    if pwsh is None:
+        pytest.skip("pwsh not installed")
+    entry = _entry(
+        db_session,
+        name="O'Brien's-laptop",
+        platform="windows",
+        smb_user="pc-alice-laptop-a1b2c3",
+        smb_password="pw123",
+    )
+    service = _service()
+
+    script = service.render_script(
+        entry, nas_host="10.0.0.5", server_url="http://10.0.0.5:8080"
+    )
+    path = tmp_path / "nazman-backup.ps1"
+    path.write_text(script, encoding="utf-8")
+
+    # Parse only: exit before executing anything.
+    parse_cmd = (
+        "$errors = $null; "
+        "[System.Management.Automation.Language.Parser]::"
+        "ParseFile('" + str(path) + "', [ref]$null, [ref]$errors) | Out-Null; "
+        "if ($errors) { $errors | ForEach-Object { $_.Message }; exit 1 }"
+    )
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", parse_cmd],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_describe_windows_includes_platform_and_share(db_session):
+    entry = _entry(
+        db_session, platform="windows", smb_user="pc-alice-laptop-a1b2c3"
+    )
+    service = _service()
+
+    info = service.describe(db_session, entry)
+    assert info["platform"] == "windows"
+    assert info["smb_share"] == "alice_laptop"
+
+
+def test_describe_linux_has_no_smb_share(db_session):
+    entry = _entry(db_session)
+    service = _service()
+
+    info = service.describe(db_session, entry)
+    assert info["platform"] == "linux"
+    assert info["smb_share"] is None
 
 
 def test_nas_backup_groups_covers_ancestors_not_prefixes(db_session):
@@ -379,6 +730,28 @@ async def test_api_create_entry(client):
     assert kwargs["username"] == "alice"
     assert kwargs["pc_label"] == "laptop"
     assert kwargs["parent_dataset"] == "tank/userbackups"
+    assert kwargs["platform"] == "linux"
+
+
+@pytest.mark.asyncio
+async def test_api_create_entry_passes_platform(client):
+    entry = PcBackupEntry(
+        name="alice-laptop", username="alice", pc_label="laptop",
+        dataset="tank/userbackups/alice/laptop",
+        parent_dataset="tank/userbackups", token="t", platform="windows",
+    )
+    with override_manager(get_pc_backup_service) as mock:
+        mock.create_entry = AsyncMock(return_value=entry)
+        mock.describe = MagicMock(return_value={"id": 1, "platform": "windows"})
+        resp = client.post("/api/pc-backups", json={
+            "name": "alice-laptop",
+            "username": "alice",
+            "pc_label": "laptop",
+            "parent_dataset": "tank/userbackups",
+            "platform": "windows",
+        })
+    assert resp.status_code == 201
+    assert mock.create_entry.await_args.kwargs["platform"] == "windows"
 
 
 @pytest.mark.asyncio
@@ -454,6 +827,24 @@ async def test_api_script_download_is_attachment(client):
     assert resp.text.startswith("#!/usr/bin/env bash")
 
 
+@pytest.mark.asyncio
+async def test_api_script_download_windows_is_ps1(client):
+    entry = PcBackupEntry(
+        name="alice-laptop", username="alice", pc_label="laptop",
+        dataset="tank/userbackups/alice/laptop",
+        parent_dataset="tank/userbackups", token="t", platform="windows",
+    )
+    with override_manager(get_pc_backup_service) as mock:
+        mock.get_entry = MagicMock(return_value=entry)
+        mock.render_script = MagicMock(return_value="$ErrorActionPreference = 'Stop'\n")
+        resp = client.get("/api/pc-backups/1/script")
+    assert resp.status_code == 200
+    disposition = resp.headers["content-disposition"]
+    assert "attachment" in disposition
+    assert 'filename="nazman-backup.ps1"' in disposition
+    assert "alice-laptop.ps1" not in disposition
+
+
 # ── API: heartbeat (token-authenticated, no admin session) ───────────────
 
 
@@ -512,4 +903,12 @@ def test_pc_backup_user_guide_is_standalone(client):
     assert "Back Up Your PC" in resp.text
     # No app shell: the audience has no NAZMan account, so the page must not
     # carry the navigation (and its login modal) from base.html.
+    assert "nav-item" not in resp.text
+
+
+def test_pc_backup_windows_guide_is_standalone(client):
+    resp = client.get("/pc-backup-guide-windows")
+    assert resp.status_code == 200
+    assert "Back Up Your PC (Windows 11)" in resp.text
+    assert "robocopy" in resp.text
     assert "nav-item" not in resp.text

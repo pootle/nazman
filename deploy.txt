@@ -110,6 +110,7 @@ docs/snapshots.md
 docs/backup.md
 docs/pc-backup.md
 docs/pc-backup-user.md
+docs/pc-backup-user-windows.md
 docs/restore.md
 docs/alerts.md
 docs/disk-failure.md

@@ -1,22 +1,25 @@
-"""PC backup entries: per-(user, PC) datasets, NFS exports, client script,
-heartbeat snapshots and retention.
+"""PC backup entries: per-(user, PC) datasets, network shares, client
+scripts, heartbeat snapshots and retention.
 
 A PC backup entry pairs a user with a machine. NAZMan provisions one ZFS
-dataset (``<parent>/<user>/<pc>``) with its own NFS export, hands the PC user
-a generated rsync script, and takes an ``auto-*`` snapshot each time the
-script reports a successful run (snapshot-on-finish). The parent dataset is
-meant to be covered by a NAS backup group for off-disk protection; the entry
-list shows which groups cover it.
+dataset (``<parent>/<user>/<pc>``) with its own share, hands the PC user a
+generated backup script, and takes an ``auto-*`` snapshot each time the
+script reports a successful run (snapshot-on-finish). Linux entries get an
+NFS export and an rsync script; Windows entries get an SMB share restricted
+to a per-entry Samba account and a PowerShell/robocopy script. The parent
+dataset is meant to be covered by a NAS backup group for off-disk protection;
+the entry list shows which groups cover it.
 
 This is a service because it spans several managers: ZfsManager creates the
-datasets, NfsManager owns the export (``sharenfs`` + anon provisioning), and
-SnapshotManager takes the restore points. ZFS stays the source of truth for
-datasets, snapshots and exports; only the entry metadata and heartbeat state
-live in SQLite.
+datasets, NfsManager owns the NFS export and SmbManager the SMB share and
+per-entry account, and SnapshotManager takes the restore points. ZFS stays
+the source of truth for datasets, snapshots and exports; only the entry
+metadata, share credentials and heartbeat state live in SQLite.
 """
 
 import contextlib
 import logging
+import re
 import secrets
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -24,12 +27,14 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from ..managers.nfs_manager import NfsManager
+from ..managers.smb_manager import SmbManager
 from ..managers.snapshot_manager import SnapshotManager
 from ..managers.zfs_manager import ZfsManager
 from ..models.backup_zfs import BackupGroup, BackupGroupDataset
 from ..models.pc_backup import PcBackupEntry
 from ..utils.commands import run_zfs
-from ..utils.exceptions import DatasetError, NotFoundError, ValidationError
+from ..utils.exceptions import DatasetError, NotFoundError, SmbError, ValidationError
+from ..utils.notification_store import notification_store
 from ..utils.validation import validate_dataset_component, validate_dataset_name
 
 logger = logging.getLogger(__name__)
@@ -37,6 +42,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_RETENTION = 72
 _NAME_MAX = 100
 _RETENTION_MAX = 1000
+_PLATFORMS = ("linux", "windows")
 
 # The client script is generated per entry. @@PLACEHOLDER@@ markers are
 # substituted by render_script(); everything else (including bash $vars and
@@ -384,6 +390,450 @@ main() {
 main "$@"
 '''
 
+# Windows 11 client: PowerShell + robocopy over SMB. Same @@PLACEHOLDER@@
+# contract as the bash template, plus the per-entry Samba credentials.
+_WINDOWS_SCRIPT_TEMPLATE = r'''#
+# NAZMan PC backup — @@NAME@@
+#
+# Copies your folders to a private backup folder on the NAS over SMB using
+# robocopy, then reports the result to NAZMan so your administrator can see
+# when you last backed up.
+#
+# This file was generated for you by NAZMan for Windows 11. To change what
+# is backed up or how often, edit your settings file (created on first run):
+#
+#     %USERPROFILE%\.config\nazman-backup.conf
+#
+# Usage (from PowerShell):
+#   powershell -NoProfile -ExecutionPolicy Bypass -File nazman-backup.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File nazman-backup.ps1 --status
+#   powershell -NoProfile -ExecutionPolicy Bypass -File nazman-backup.ps1 --install-scheduler
+#   powershell -NoProfile -ExecutionPolicy Bypass -File nazman-backup.ps1 --uninstall-scheduler
+#   powershell -NoProfile -ExecutionPolicy Bypass -File nazman-backup.ps1 --install-shortcut
+#   powershell -NoProfile -ExecutionPolicy Bypass -File nazman-backup.ps1 --remove-shortcut
+
+$ErrorActionPreference = 'Stop'
+
+# -- Generated values (tied to your NAZMan entry; do not edit) -------------
+$EntryName   = '@@NAME@@'
+$NasHost     = '@@NAS_HOST@@'
+$Dataset     = '@@DATASET@@'
+$ShareName   = '@@SMB_SHARE@@'
+$SmbUser     = '@@SMB_USER@@'
+$SmbPassword = '@@SMB_PASSWORD@@'
+$Token       = '@@TOKEN@@'
+$ServerUrl   = '@@SERVER_URL@@'
+$TaskName    = 'nazman-backup-@@SLUG@@'
+
+$ConfPath   = Join-Path $env:USERPROFILE '.config\nazman-backup.conf'
+$StateDir   = Join-Path $env:LOCALAPPDATA 'nazman-backup'
+$LogFile    = Join-Path $StateDir 'backup.log'
+$ScriptPath = $MyInvocation.MyCommand.Path
+$RemotePath = "\\$NasHost\$ShareName"
+
+# -- Settings (defaults; your conf file overrides these) -------------------
+$SOURCES = @(
+    (Join-Path $env:USERPROFILE 'Desktop'),
+    (Join-Path $env:USERPROFILE 'Documents'),
+    (Join-Path $env:USERPROFILE 'Downloads'),
+    (Join-Path $env:USERPROFILE 'Pictures'),
+    (Join-Path $env:USERPROFILE 'Music'),
+    (Join-Path $env:USERPROFILE 'Videos')
+)
+$EXCLUDES = @('AppData')
+$MIRROR = 0
+$TIMER_TIME = '02:30'
+
+function Write-DefaultConf {
+    if (Test-Path -LiteralPath $ConfPath) { return }
+    New-Item -ItemType Directory -Force -Path (Split-Path $ConfPath) | Out-Null
+    $conf = @'
+# NAZMan PC backup settings -- edit this file, save, then run the script
+# again. Changes here apply to every run (manual and automatic).
+#
+# This file is PowerShell: folder lists use @(...), one quoted path per
+# line, commas between lines.
+
+# Folders to back up. Each one appears in your backup under its own name.
+# Tip: if you use OneDrive it may hold your Documents etc. instead -- add
+# its folder too, e.g. "$env:USERPROFILE\OneDrive".
+$SOURCES = @(
+    "$env:USERPROFILE\Desktop",
+    "$env:USERPROFILE\Documents",
+    "$env:USERPROFILE\Downloads",
+    "$env:USERPROFILE\Pictures",
+    "$env:USERPROFILE\Music",
+    "$env:USERPROFILE\Videos"
+)
+
+# Folder names to skip, at any depth (caches, app junk, ...).
+$EXCLUDES = @('AppData')
+
+# 1 = also remove from the backup any file you delete here (mirror mode).
+# Use with care: the server keeps snapshots, but mirror mode makes the
+# backup follow deletions immediately.
+$MIRROR = 0
+
+# Time of day (24h, HH:MM) for the automatic daily backup, used by
+# --install-scheduler.
+$TIMER_TIME = '02:30'
+'@
+    Set-Content -LiteralPath $ConfPath -Value $conf -Encoding UTF8
+    Write-Host "Created settings file: $ConfPath"
+    Write-Host "Edit it to choose which folders to back up."
+}
+
+function Show-Usage {
+    @"
+Usage: $ScriptPath [command]
+
+Commands:
+  (none)                 run one backup now
+  --status               show when you last backed up and what happened
+  --install-scheduler    back up automatically every day (also adds the
+                         Start menu shortcut)
+  --uninstall-scheduler  remove the automatic backup (keeps the shortcut)
+  --install-shortcut     add a "back up now" Start menu entry
+  --remove-shortcut      remove the "back up now" Start menu entry
+
+Settings: $ConfPath
+Log:      $LogFile
+NAZMan:   $ServerUrl
+"@ | Write-Host
+}
+
+function Write-LogLine([string]$Message) {
+    if (-not (Test-Path -LiteralPath $StateDir)) {
+        New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    }
+    if (Test-Path -LiteralPath $LogFile) {
+        if ((Get-Item -LiteralPath $LogFile).Length -gt 1MB) {
+            Set-Content -LiteralPath $LogFile -Encoding UTF8 `
+                -Value (Get-Content -LiteralPath $LogFile -Tail 500)
+        }
+    }
+    $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+    Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
+}
+
+function Report-Heartbeat([string]$Status, $Bytes, [string]$ErrMsg) {
+    $payload = @{ token = $Token; status = $Status }
+    if ($null -ne $Bytes) { $payload['bytes'] = [long]$Bytes }
+    if ($ErrMsg) { $payload['error'] = $ErrMsg }
+    try {
+        Invoke-RestMethod -Method Post -TimeoutSec 20 `
+            -Uri "$ServerUrl/api/pc-backups/heartbeat" `
+            -ContentType 'application/json' `
+            -Body ($payload | ConvertTo-Json -Compress) | Out-Null
+    } catch {
+        Write-Host "Note: could not report to NAZMan at $ServerUrl (your backup is unaffected)."
+    }
+}
+
+# Best-effort desktop toast (Windows 10/11). Toasts only render in an
+# interactive session: a signed-out scheduled run, or a machine with
+# notifications switched off, simply gets no popup -- the backup, the
+# console output and the log are unaffected.
+function Show-Toast([string]$Title, [string]$Body) {
+    try {
+        if ($Body.Length -gt 160) { $Body = $Body.Substring(0, 157) + '...' }
+        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+        [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+        [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
+        $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(
+            [Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+        $texts = $xml.GetElementsByTagName('text')
+        $texts.Item(0).AppendChild($xml.CreateTextNode($Title)) | Out-Null
+        $texts.Item(1).AppendChild($xml.CreateTextNode($Body)) | Out-Null
+        $toast = New-Object -TypeName Windows.UI.Notifications.ToastNotification -ArgumentList $xml
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('NAZMan Backup').Show($toast)
+    } catch {
+    }
+}
+
+function Format-Duration([TimeSpan]$Elapsed) {
+    if ($Elapsed.TotalHours -ge 1) { return ('{0:N1} hours' -f $Elapsed.TotalHours) }
+    if ($Elapsed.TotalMinutes -ge 1) { return ('{0:N1} min' -f $Elapsed.TotalMinutes) }
+    return ('{0} sec' -f [math]::Round($Elapsed.TotalSeconds))
+}
+
+# net use reports its errors on stderr, and this script runs with
+# $ErrorActionPreference = 'Stop': a 2>&1 redirect turns those stderr lines
+# into terminating errors, which aborts the script on the harmless
+# "no previous mapping" cleanup before the connection is even attempted.
+# Invoke-NetUse runs net use under a local Continue and callers judge it by
+# exit code instead.
+function Invoke-NetUse {
+    param([string[]]$NetArgs)
+    $ErrorActionPreference = 'Continue'
+    return & net use @NetArgs 2>&1
+}
+
+function Connect-Share {
+    Invoke-NetUse @($RemotePath, '/delete', '/yes') | Out-Null
+    $out = Invoke-NetUse @($RemotePath, $SmbPassword, "/user:$SmbUser", '/persistent:no')
+    if ($LASTEXITCODE -ne 0) {
+        $detail = ($out -join ' ')
+        if ($detail -match '1219|multiple connections') {
+            throw "this PC already has a connection to $NasHost under a different user name. Close any open windows or files on the NAS, or run 'net use * /delete' to drop every NAS connection, then run this script again. net use said: $detail"
+        }
+        throw "could not connect to $RemotePath ($detail)"
+    }
+}
+
+function Disconnect-Share {
+    Invoke-NetUse @($RemotePath, '/delete', '/yes') | Out-Null
+}
+
+function Join-SharePath([string]$Name) {
+    if ($Name) { return "$RemotePath\$Name" }
+    return $RemotePath
+}
+
+function Format-Size($Bytes) {
+    if ($Bytes -ge 1TB) { return ('{0:N1} TB' -f ($Bytes / 1TB)) }
+    if ($Bytes -ge 1GB) { return ('{0:N1} GB' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:N1} MB' -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ('{0:N1} KB' -f ($Bytes / 1KB)) }
+    return "$Bytes B"
+}
+
+function Copy-SourceToShare([string]$Src) {
+    $base = Split-Path $Src -Leaf
+    $dest = Join-SharePath $base
+    Write-Host "== Backing up $Src\ to your NAS backup folder ($base\) =="
+    $rcArgs = @($Src, $dest, '/E', '/XJ', '/R:2', '/W:5', '/NP')
+    foreach ($ex in $EXCLUDES) { $rcArgs += @('/XD', $ex) }
+    if ($MIRROR -eq 1) {
+        Write-Host 'MIRROR mode is on: files you delete here will also be deleted on the NAS.'
+        $rcArgs += '/MIR'
+    }
+    & robocopy @rcArgs
+    $code = $LASTEXITCODE
+    # robocopy exit codes 0-7 are success variants; 8 and above are errors.
+    if ($code -ge 8) {
+        throw "robocopy failed for $Src (exit code $code)"
+    }
+}
+
+function Invoke-Backup {
+    if (-not (Test-Path -LiteralPath $StateDir)) {
+        New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    }
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    Write-Host "== NAZMan backup: $EntryName -- started =="
+    Show-Toast 'Backup started' "NAZMan backup: $EntryName is copying your files to the NAS."
+
+    try {
+        Connect-Share
+    } catch {
+        $msg = $_.Exception.Message
+        Write-Host $msg
+        Write-LogLine "FAILED: $msg"
+        Show-Toast 'Backup failed' "NAZMan backup: $EntryName -- $msg"
+        Report-Heartbeat 'error' $null $msg
+        return $false
+    }
+
+    $failed = $false
+    $errMsg = ''
+    try {
+        foreach ($src in $SOURCES) {
+            if (-not (Test-Path -LiteralPath $src)) {
+                Write-Host "Skipping missing folder: $src"
+                continue
+            }
+            try {
+                Copy-SourceToShare $src
+            } catch {
+                $failed = $true
+                $errMsg = $_.Exception.Message
+                Write-LogLine "FAILED: $errMsg"
+            }
+        }
+    } finally {
+        Disconnect-Share
+    }
+
+    if ($failed) {
+        Write-Host "Backup finished with errors: $errMsg"
+        Show-Toast 'Backup failed' "NAZMan backup: $EntryName -- $errMsg"
+        Report-Heartbeat 'error' $null $errMsg
+        return $false
+    }
+
+    $bytes = 0L
+    foreach ($src in $SOURCES) {
+        if (-not (Test-Path -LiteralPath $src)) { continue }
+        $dest = Join-SharePath (Split-Path $src -Leaf)
+        $sum = (Get-ChildItem -LiteralPath $dest -Recurse -File -Force -ErrorAction SilentlyContinue |
+                Measure-Object -Property Length -Sum).Sum
+        if ($null -ne $sum) { $bytes += [long]$sum }
+    }
+    $human = Format-Size $bytes
+    $took = Format-Duration $sw.Elapsed
+    Write-LogLine "OK: backup complete ($human on the NAS, $took)"
+    Write-Host "Backup complete. Your files are on the NAS ($human) in $took."
+    Show-Toast 'Backup finished' "NAZMan backup: $EntryName -- $human copied in $took."
+    Report-Heartbeat 'success' $bytes ''
+    return $true
+}
+
+function Show-Status {
+    Write-Host "NAZMan PC backup: $EntryName"
+    Write-Host "  server:   $ServerUrl"
+    Write-Host "  share:    $RemotePath"
+    if (Test-Path -LiteralPath $LogFile) {
+        Write-Host "  recent activity:"
+        Get-Content -LiteralPath $LogFile -Tail 5 | ForEach-Object { Write-Host "    $_" }
+    } else {
+        Write-Host "  no runs logged yet"
+    }
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($task) {
+        $info = $task | Get-ScheduledTaskInfo
+        Write-Host "  schedule: automatic daily backup ($TIMER_TIME)"
+        Write-Host "    last run: $($info.LastRunTime)"
+        Write-Host "    next run: $($info.NextRunTime)"
+    } else {
+        Write-Host "  schedule: automatic backup not installed (run: $ScriptPath --install-scheduler)"
+    }
+    if (Test-Path -LiteralPath (Get-ShortcutPath)) {
+        Write-Host '  start menu: "nazman-backup" -- run it any time to back up now'
+    }
+    Write-Host "  settings: $ConfPath"
+    Write-Host "  log:      $LogFile"
+}
+
+function Install-Scheduler {
+    if ($TIMER_TIME -notmatch '^\d{1,2}:\d{2}$') {
+        Write-Host "TIMER_TIME in $ConfPath must be HH:MM (24 hour clock); got: $TIMER_TIME"
+        exit 1
+    }
+
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+        -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`""
+    $trigger = New-ScheduledTaskTrigger -Daily -At $TIMER_TIME
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable
+
+    # A password lets the task run while you are signed out (like the Linux
+    # timer with linger); Task Scheduler stores it encrypted under your
+    # account. Empty password: the backup only runs while you are signed in.
+    $password = Read-Host 'Windows account password for unattended backups (leave empty to run only when signed in)' -AsSecureString
+
+    try {
+        if ($password.Length -gt 0) {
+            Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+                -Settings $settings -Force `
+                -User "$env:COMPUTERNAME\$env:USERNAME" -Password $password | Out-Null
+            Write-Host "Automatic daily backup installed (every day at $TIMER_TIME)."
+            Write-Host "Backups also run while you are signed out."
+        } else {
+            Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+                -Settings $settings -Force -User $env:USERNAME | Out-Null
+            Write-Host "Automatic daily backup installed (every day at $TIMER_TIME, only while you are signed in)."
+        }
+    } catch {
+        Write-Host "Could not register the scheduled task: $($_.Exception.Message)"
+        exit 1
+    }
+
+    Install-Shortcut
+}
+
+function Uninstall-Scheduler {
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Write-Host "Automatic backup removed. Your existing backups on the NAS are untouched."
+    Write-Host 'The Start menu shortcut was kept -- remove it with --remove-shortcut if you do not want it.'
+}
+
+function Get-ShortcutPath {
+    Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\nazman-backup.lnk'
+}
+
+function Install-Shortcut {
+    if (-not (Test-Path -LiteralPath $StateDir)) {
+        New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    }
+    $lnkPath = Get-ShortcutPath
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($lnkPath)
+        $shortcut.TargetPath = 'powershell.exe'
+        $shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`""
+        $shortcut.WorkingDirectory = $StateDir
+        $shortcut.Description = 'Back up this PC to the NAZMan server now'
+        $shortcut.WindowStyle = 1
+        $shortcut.Save()
+        Write-Host "Start menu shortcut created: $lnkPath"
+        Write-Host 'Open the Start menu and pick "nazman-backup" whenever you want to back up now.'
+    } catch {
+        Write-Host "Could not create the Start menu shortcut: $($_.Exception.Message)"
+        exit 1
+    }
+}
+
+function Remove-Shortcut {
+    $lnkPath = Get-ShortcutPath
+    if (Test-Path -LiteralPath $lnkPath) {
+        Remove-Item -LiteralPath $lnkPath -Force
+        Write-Host 'Start menu shortcut removed. Your existing backups on the NAS are untouched.'
+    } else {
+        Write-Host 'No Start menu shortcut was installed.'
+    }
+}
+
+$rawAction = 'run'
+if ($args.Count -gt 0) { $rawAction = $args[0] }
+
+if ($rawAction -in '-h', '--help') {
+    Show-Usage
+    exit 0
+}
+
+# Accept single- or double-dash commands: -status and --status mean the same.
+$action = $rawAction -replace '^-+', '--'
+
+Write-DefaultConf
+if (Test-Path -LiteralPath $ConfPath) {
+    try {
+        . $ConfPath
+    } catch {
+        Write-Host "Could not read settings file ${ConfPath}: $($_.Exception.Message)"
+        exit 1
+    }
+}
+
+switch ($action) {
+    'run' {
+        $mutex = New-Object System.Threading.Mutex($false, "nazman-backup-@@SLUG@@")
+        if (-not $mutex.WaitOne(0)) {
+            Write-Host 'Another backup run is already in progress; exiting.'
+            exit 0
+        }
+        $ok = $false
+        try {
+            $ok = Invoke-Backup
+        } finally {
+            $mutex.ReleaseMutex() | Out-Null
+            $mutex.Dispose()
+        }
+        if (-not $ok) { exit 1 }
+    }
+    '--status'              { Show-Status }
+    '--install-scheduler'   { Install-Scheduler }
+    '--uninstall-scheduler' { Uninstall-Scheduler }
+    '--install-shortcut'    { Install-Shortcut }
+    '--remove-shortcut'     { Remove-Shortcut }
+    default {
+        Write-Host "Unknown option: $action"
+        Show-Usage
+        exit 1
+    }
+}
+'''
+
 
 class PcBackupService:
     """Provisions and monitors per-(user, PC) backup entries."""
@@ -393,10 +843,12 @@ class PcBackupService:
         zfs: ZfsManager,
         nfs: NfsManager,
         snapshot: SnapshotManager,
+        smb: SmbManager,
     ):
         self._zfs = zfs
         self._nfs = nfs
         self._snapshot = snapshot
+        self._smb = smb
 
     # ── Entries ──────────────────────────────────────────────────────────
 
@@ -422,10 +874,16 @@ class PcBackupService:
         username: str,
         pc_label: str,
         parent_dataset: str,
+        platform: str = "linux",
         snapshot_on_finish: bool = True,
         retention: int = DEFAULT_RETENTION,
         client_spec: str = "*",
     ) -> PcBackupEntry:
+        if platform not in _PLATFORMS:
+            raise ValidationError(
+                f"Platform must be one of: {', '.join(_PLATFORMS)}"
+            )
+
         name = (name or "").strip()
         if not name:
             raise ValidationError("Name is required")
@@ -446,36 +904,75 @@ class PcBackupService:
         pool_name = parent_dataset.split("/", 1)[0]
         parent_rel = parent_dataset.split("/", 1)[1] if "/" in parent_dataset else ""
 
-        if not await self._zfs.dataset_exists(parent_dataset):
-            await self._zfs.create_dataset(
-                db, parent_rel, pool_name, compression="lz4"
-            )
+        share_name = None
+        if platform == "windows":
+            if not self._smb.is_server_present():
+                raise SmbError(
+                    "Windows PC backups need Samba installed on this server. "
+                    "Install it from the Share Data page (SMB install button) "
+                    "or re-run the NAZMan installer with Samba selected."
+                )
+            share_name = SmbManager.share_name_for_pc(username, pc_label)
+            self._assert_share_name_free(db, share_name, dataset)
 
-        # An existing child dataset is reused rather than rejected: deleting an
-        # entry keeps its data by default, so re-adding the same user/PC must
-        # be able to pick it back up.
+        # zfs create refuses a dataset whose *direct* parent is missing, so
+        # every level of the chain is created top-down: the parent dataset
+        # (plus any missing ancestors of it), the per-user intermediate
+        # dataset, then the leaf. Existing levels are reused rather than
+        # rejected: deleting an entry keeps its data by default, so re-adding
+        # the same user/PC must be able to pick it back up.
+        if parent_rel:
+            user_rel = f"{parent_rel}/{username}"
+        else:
+            user_rel = username
+        leaf_rel = f"{user_rel}/{pc_label}"
+
+        levels = []
+        if parent_rel:
+            rel_parts = parent_rel.split("/")
+            for i in range(1, len(rel_parts) + 1):
+                levels.append("/".join(rel_parts[:i]))
+        levels.append(user_rel)
+        levels.append(leaf_rel)
+
         created_child = False
-        if not await self._zfs.dataset_exists(dataset):
-            child_rel = f"{parent_rel}/{username}/{pc_label}" if parent_rel \
-                else f"{username}/{pc_label}"
+        for rel in levels:
+            if await self._zfs.dataset_exists(f"{pool_name}/{rel}"):
+                continue
             await self._zfs.create_dataset(
-                db, child_rel, pool_name, compression="lz4"
+                db, rel, pool_name, compression="lz4"
             )
-            created_child = True
+            if rel == leaf_rel:
+                created_child = True
 
+        smb_user = None
+        smb_password = None
+        share_created = False
         try:
-            await self._nfs.set_export(
-                db, dataset, client_spec=client_spec,
-                options={"sync": True, "no_subtree_check": True},
-            )
+            if platform == "windows":
+                smb_user = self._smb_username(username, pc_label)
+                smb_password = secrets.token_urlsafe(18)
+                await self._smb.ensure_user(smb_user, smb_password)
+                await self._smb.set_share(
+                    db, dataset, share_name=share_name, valid_users=smb_user,
+                )
+                share_created = True
+            else:
+                await self._nfs.set_export(
+                    db, dataset, client_spec=client_spec,
+                    options={"sync": True, "no_subtree_check": True},
+                )
             entry = PcBackupEntry(
                 name=name,
                 username=username,
                 pc_label=pc_label,
                 dataset=dataset,
                 parent_dataset=parent_dataset,
+                platform=platform,
                 client_spec=client_spec,
                 token=secrets.token_urlsafe(32),
+                smb_user=smb_user,
+                smb_password=smb_password,
                 snapshot_on_finish=snapshot_on_finish,
                 retention=retention,
             )
@@ -484,6 +981,12 @@ class PcBackupService:
             db.refresh(entry)
             return entry
         except Exception:
+            if share_created:
+                with contextlib.suppress(Exception):
+                    await self._smb.delete_share(db, dataset)
+            if smb_user:
+                with contextlib.suppress(Exception):
+                    await self._smb.delete_user(smb_user)
             if created_child:
                 with contextlib.suppress(Exception):
                     await run_zfs(
@@ -491,6 +994,39 @@ class PcBackupService:
                     )
             db.rollback()
             raise
+
+    def _assert_share_name_free(self, db: Session, share_name: str,
+                                dataset: str) -> None:
+        """Reject a Windows entry whose SMB share name is already taken.
+
+        PC backup shares are named ``<user>_<pc>``; neither component is
+        unique alone, so two entries for the same user and PC label (even
+        under different parents) would collide on one share name.
+        """
+        for other in self.list_entries(db):
+            if other.dataset == dataset:
+                continue
+            if SmbManager.share_name_for_pc(
+                other.username, other.pc_label
+            ) == share_name:
+                raise ValidationError(
+                    f"The SMB share name '{share_name}' is already used by "
+                    f"entry '{other.name}' (same user and PC label). Use a "
+                    f"different user or PC label."
+                )
+        for share in self._smb.list_shares(db):
+            if share.get("share_name") == share_name and \
+                    share.get("dataset_name") != dataset:
+                raise ValidationError(
+                    f"The SMB share name '{share_name}' is already used by "
+                    f"the share for '{share.get('dataset_name')}'."
+                )
+
+    @staticmethod
+    def _smb_username(username: str, pc_label: str) -> str:
+        slug = re.sub(r"[^a-z0-9-]", "-", f"{username}-{pc_label}".lower())
+        slug = re.sub(r"-+", "-", slug).strip("-")[:20]
+        return f"pc-{slug}-{secrets.token_hex(3)}"
 
     async def update_entry(
         self,
@@ -529,6 +1065,15 @@ class PcBackupService:
         entry = self.get_entry(db, entry_id)
         dataset = entry.dataset
 
+        # Tear the Windows share down before any dataset destruction, while
+        # delete_share's existence check can still see the dataset.
+        if entry.platform == "windows":
+            with contextlib.suppress(Exception):
+                await self._smb.delete_share(db, dataset)
+            if entry.smb_user:
+                with contextlib.suppress(Exception):
+                    await self._smb.delete_user(entry.smb_user)
+
         if destroy_dataset:
             _, stderr, returncode = await run_zfs(
                 "destroy", "-R", dataset, timeout=300, check=False
@@ -538,8 +1083,9 @@ class PcBackupService:
                     f"Failed to destroy dataset '{dataset}': {stderr.strip()}"
                 )
 
-        with contextlib.suppress(Exception):
-            await self._nfs.delete_export(db, dataset)
+        if entry.platform != "windows":
+            with contextlib.suppress(Exception):
+                await self._nfs.delete_export(db, dataset)
 
         db.delete(entry)
         db.commit()
@@ -573,7 +1119,44 @@ class PcBackupService:
                 )
                 entry.last_error = f"snapshot failed: {exc}"
                 db.commit()
+
+        self._journal_heartbeat(entry, status, bytes_transferred)
         return entry
+
+    @staticmethod
+    def _journal_heartbeat(
+        entry: PcBackupEntry,
+        status: str,
+        bytes_transferred: Optional[int],
+    ) -> None:
+        """Journal a finished run so the notification bell/message history
+        shows it, the same way NAS backup sessions are journaled. A failure
+        here must never break the heartbeat report."""
+        if status == "success":
+            level = "success"
+            title = "PC backup finished"
+            message = f"Backup '{entry.name}' completed"
+            if entry.last_error:
+                message += f" ({entry.last_error})"
+        else:
+            level = "error"
+            title = "PC backup failed"
+            message = f"Backup '{entry.name}' failed"
+            if entry.last_error:
+                message += f": {entry.last_error}"
+        try:
+            notification_store.add(
+                level=level,
+                title=title,
+                message=message,
+                source="pc-backup",
+                bytes=bytes_transferred or None,
+            )
+        except Exception:
+            logger.warning(
+                "failed to journal PC backup heartbeat for '%s'", entry.name,
+                exc_info=True,
+            )
 
     async def snapshot_entry(self, db: Session, entry: PcBackupEntry) -> None:
         snap_name = f"auto-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
@@ -612,7 +1195,19 @@ class PcBackupService:
             "@@SERVER_URL@@": server_url,
             "@@TOKEN@@": entry.token,
         }
-        script = _SCRIPT_TEMPLATE
+        if entry.platform == "windows":
+            # PS single-quoted strings only need '' doubling; the entry name
+            # is free text, everything else is generated or validated.
+            replacements["@@NAME@@"] = entry.name.replace("'", "''")
+            replacements["@@SMB_SHARE@@"] = SmbManager.share_name_for_pc(
+                entry.username, entry.pc_label
+            )
+            replacements["@@SMB_USER@@"] = entry.smb_user or ""
+            replacements["@@SMB_PASSWORD@@"] = entry.smb_password or ""
+            template = _WINDOWS_SCRIPT_TEMPLATE
+        else:
+            template = _SCRIPT_TEMPLATE
+        script = template
         for marker, value in replacements.items():
             script = script.replace(marker, value)
         return script
@@ -644,6 +1239,11 @@ class PcBackupService:
             "pc_label": entry.pc_label,
             "dataset": entry.dataset,
             "parent_dataset": entry.parent_dataset,
+            "platform": entry.platform,
+            "smb_share": (
+                SmbManager.share_name_for_pc(entry.username, entry.pc_label)
+                if entry.platform == "windows" else None
+            ),
             "client_spec": entry.client_spec,
             "snapshot_on_finish": entry.snapshot_on_finish,
             "retention": entry.retention,

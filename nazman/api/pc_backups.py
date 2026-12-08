@@ -26,6 +26,7 @@ class PcBackupCreate(BaseModel):
     username: str
     pc_label: str
     parent_dataset: str
+    platform: str = "linux"
     snapshot_on_finish: bool = True
     retention: int = 72
 
@@ -63,6 +64,7 @@ async def create_entry(
         username=body.username,
         pc_label=body.pc_label,
         parent_dataset=body.parent_dataset,
+        platform=body.platform,
         snapshot_on_finish=body.snapshot_on_finish,
         retention=body.retention,
     )
@@ -116,7 +118,12 @@ async def download_script(
     nas_host = request.url.hostname or "nas"
     server_url = f"{request.url.scheme}://{request.url.netloc}"
     script = service.render_script(entry, nas_host=nas_host, server_url=server_url)
-    filename = f"nazman-backup-{entry.username}-{entry.pc_label}.sh"
+    # Windows downloads are always plain nazman-backup.ps1: a user keeps one
+    # script per machine, so the name is unique within their file store.
+    if entry.platform == "windows":
+        filename = "nazman-backup.ps1"
+    else:
+        filename = f"nazman-backup-{entry.username}-{entry.pc_label}.sh"
     return PlainTextResponse(
         script,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},

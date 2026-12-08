@@ -10,10 +10,12 @@
         <div class="card-body">
             <p style="margin:0">
                 <i class="fas fa-book"></i>
-                The PC user guide lives at
+                The PC user guides live at
                 <a href="/pc-backup-guide" id="pc-guide-url" target="_blank"><code>/pc-backup-guide</code></a>
-                — share that URL (with the downloaded script) with the person backing up a PC.
-                They do not need a NAZMan account.
+                (Ubuntu/Linux) and
+                <a href="/pc-backup-guide-windows" target="_blank"><code>/pc-backup-guide-windows</code></a>
+                (Windows 11) — share the matching URL, with the downloaded script,
+                with the person backing up a PC. They do not need a NAZMan account.
             </p>
         </div>
     </div>
@@ -48,6 +50,14 @@
         </div>
         <form id="pc-create-form">
             <div class="form-group">
+                <label for="pc-platform">Platform:</label>
+                <select id="pc-platform">
+                    <option value="linux">Linux — NFS export + rsync script (.sh)</option>
+                    <option value="windows">Windows 11 — SMB share + robocopy script (.ps1)</option>
+                </select>
+                <p class="text-muted" id="pc-platform-hint"></p>
+            </div>
+            <div class="form-group">
                 <label for="pc-username">User:</label>
                 <input type="text" id="pc-username" required placeholder="e.g. alice"
                        pattern="[a-zA-Z0-9._-]+" title="Letters, numbers, hyphens, underscores, periods">
@@ -64,12 +74,10 @@
             </div>
             <div class="form-group">
                 <label for="pc-parent">Parent dataset:</label>
-                <input type="text" id="pc-parent" required value="tank/userbackups"
-                       list="pc-dataset-options">
-                <datalist id="pc-dataset-options"></datalist>
+                <select id="pc-parent" required></select>
                 <p class="text-muted">
                     The new dataset is created as <code>&lt;parent&gt;/&lt;user&gt;/&lt;pc&gt;</code>,
-                    e.g. <code>tank/userbackups/alice/laptop</code>. A missing parent is created too.
+                    e.g. <code>tank/userbackups/alice/laptop</code>.
                 </p>
             </div>
             <div class="form-group">
@@ -150,12 +158,24 @@
 let pcEntries = [];
 let pcDeleteId = null;
 
+const PC_PLATFORM_HINTS = {
+    linux: 'Provisions an NFS export for this user/PC. The server needs the NFS server installed.',
+    windows: 'Provisions an SMB share and a dedicated Samba account. The server needs Samba installed (see the Share Data page).',
+};
+
 document.addEventListener('DOMContentLoaded', function() {
     loadPcBackups();
     document.getElementById('pc-create-form').addEventListener('submit', handleCreate);
     document.getElementById('pc-edit-form').addEventListener('submit', handleEdit);
     document.getElementById('pc-delete-form').addEventListener('submit', handleDelete);
+    document.getElementById('pc-platform').addEventListener('change', updatePlatformHint);
 });
+
+function updatePlatformHint() {
+    const platform = document.getElementById('pc-platform').value;
+    document.getElementById('pc-platform-hint').textContent =
+        PC_PLATFORM_HINTS[platform] || '';
+}
 
 async function loadPcBackups() {
     try {
@@ -192,6 +212,7 @@ function renderPcEntries() {
                 <tr>
                     <th>Name</th>
                     <th>User / PC</th>
+                    <th>Platform</th>
                     <th>Dataset</th>
                     <th>Last backup</th>
                     <th>Size</th>
@@ -205,6 +226,9 @@ function renderPcEntries() {
                     <tr>
                         <td>${escapeHtml(e.name)}</td>
                         <td>${escapeHtml(e.username)} / ${escapeHtml(e.pc_label)}</td>
+                        <td>${e.platform === 'windows'
+                            ? `<span title="SMB share ${escapeHtml(e.smb_share || '')}">Windows 11</span>`
+                            : 'Linux'}</td>
                         <td><code>${escapeHtml(e.dataset)}</code></td>
                         <td>${entryStatusBadge(e)}</td>
                         <td>${e.last_bytes != null ? formatBytes(e.last_bytes) : '—'}</td>
@@ -215,7 +239,7 @@ function renderPcEntries() {
                             ? escapeHtml(e.nas_backup_groups.join(', '))
                             : '<a href="/backup" title="Add the parent dataset to a backup group so these backups are protected off-disk">⚠ not covered</a>'}</td>
                         <td>
-                            <button class="btn btn-sm btn-secondary action-btn" onclick="downloadPcScript(${e.id}, '${escapeHtml(e.username)}-${escapeHtml(e.pc_label)}')" title="Download the backup script for this PC">
+                            <button class="btn btn-sm btn-secondary action-btn" onclick="downloadPcScript(${e.id})" title="Download the backup script for this PC">
                                 <i class="fas fa-download"></i>
                             </button>
                             <button class="btn btn-sm btn-secondary action-btn" onclick="showEditModal(${e.id})" title="Edit entry">
@@ -232,7 +256,11 @@ function renderPcEntries() {
     `;
 }
 
-async function downloadPcScript(id, slug) {
+async function downloadPcScript(id) {
+    const entry = pcEntries.find(x => x.id === id);
+    const isWindows = !!entry && entry.platform === 'windows';
+    const slug = entry ? `${entry.username}-${entry.pc_label}` : String(id);
+    const guide = isWindows ? '/pc-backup-guide-windows' : '/pc-backup-guide';
     try {
         const response = await fetch(`/api/pc-backups/${id}/script`, {
             headers: { Authorization: `Bearer ${localStorage.getItem('nazman_token') || ''}` }
@@ -242,34 +270,45 @@ async function downloadPcScript(id, slug) {
             throw new Error(err.detail || 'Request failed');
         }
         const text = await response.text();
-        const blob = new Blob([text], { type: 'text/x-shellscript' });
+        const blob = new Blob([text], { type: isWindows ? 'text/plain' : 'text/x-shellscript' });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
-        a.download = `nazman-backup-${slug}.sh`;
+        a.download = isWindows ? 'nazman-backup.ps1' : `nazman-backup-${slug}.sh`;
         document.body.appendChild(a);
         a.click();
         a.remove();
         URL.revokeObjectURL(a.href);
-        showAlert('Script downloaded. Send it to the PC user along with the /pc-backup-guide URL.', 'success');
+        showAlert(`Script downloaded. Send it to the PC user along with the ${guide} URL.`, 'success');
     } catch (error) {
         showAlert('Failed to download script: ' + error.message, 'error');
     }
 }
 
 async function loadDatasetOptions() {
-    const datalist = document.getElementById('pc-dataset-options');
+    const select = document.getElementById('pc-parent');
     try {
         const datasets = await api.getDatasets();
-        datalist.innerHTML = datasets.map(d => `<option value="${escapeHtml(d.name)}"></option>`).join('');
+        if (datasets.length === 0) {
+            select.innerHTML = '<option value="" selected>No datasets found — create one on the Datasets page first</option>';
+            return;
+        }
+        select.innerHTML = datasets.map(d =>
+            `<option value="${escapeHtml(d.name)}">${escapeHtml(d.name)}</option>`).join('');
+        // Keep the old default when it exists, so the common case stays one click.
+        const preferred = datasets.find(d => d.name === 'tank/userbackups');
+        select.value = preferred ? preferred.name : datasets[0].name;
     } catch (error) {
         console.error('Failed to load datasets:', error);
+        select.innerHTML = '<option value="" selected>Failed to load datasets</option>';
     }
 }
 
 function showCreateModal() {
     document.getElementById('pc-create-form').reset();
+    document.getElementById('pc-platform').value = 'linux';
     document.getElementById('pc-retention').value = 72;
     document.getElementById('pc-snapshot-on-finish').checked = true;
+    updatePlatformHint();
     loadDatasetOptions();
     document.getElementById('pc-create-modal').style.display = 'flex';
 }
@@ -290,6 +329,7 @@ async function handleCreate(e) {
             username,
             pc_label: pcLabel,
             parent_dataset: parent,
+            platform: document.getElementById('pc-platform').value,
             snapshot_on_finish: document.getElementById('pc-snapshot-on-finish').checked,
             retention: parseInt(document.getElementById('pc-retention').value, 10),
         });
@@ -336,8 +376,11 @@ function showDeleteModal(id) {
     const entry = pcEntries.find(x => x.id === id);
     if (!entry) return;
     pcDeleteId = id;
+    const shareNote = entry.platform === 'windows'
+        ? 'The SMB share and its Samba account are removed.'
+        : 'The NFS export is removed.';
     document.getElementById('pc-delete-text').textContent =
-        `Delete "${entry.name}" (${entry.dataset})? The NFS export is removed. ` +
+        `Delete "${entry.name}" (${entry.dataset})? ${shareNote} ` +
         `The dataset and its backups are kept unless you choose the destructive option.`;
     document.getElementById('pc-delete-destroy').checked = false;
     document.getElementById('pc-delete-modal').style.display = 'flex';

@@ -86,7 +86,7 @@ def build_container() -> Container:
     backup_groups = BackupGroupService(
         zfs_backup=zfs_backup, backup=backup, scheduler=scheduler, alerter=alerts,
     )
-    pc_backups = PcBackupService(zfs=zfs, nfs=nfs, snapshot=snapshot)
+    pc_backups = PcBackupService(zfs=zfs, nfs=nfs, snapshot=snapshot, smb=smb)
     task_status = TaskStatusService(
         backup_groups=backup_groups, system_restore=system_restore, scheduler=scheduler,
         disk_jobs=disk_jobs,

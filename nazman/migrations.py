@@ -184,9 +184,11 @@ def migrate_backup_tables(engine, conn) -> None:
     keys are re-created idempotently so dedup guarantees hold even on
     pre-existing tables.  The pre-rotation tables are wiped by
     ``_reset_legacy_backup_tables`` first, so they never reach this loop.
+    ``pc_backup_entries`` is covered too, so installs predating the
+    platform/SMB-account columns pick them up here.
     """
     try:
-        from .models import backup_zfs
+        from .models import backup_zfs, pc_backup
         backup_specs = [
             ("backup_groups", backup_zfs.BackupGroup, [
                 "CREATE UNIQUE INDEX IF NOT EXISTS ix_backup_groups_name ON backup_groups(name)",
@@ -205,6 +207,7 @@ def migrate_backup_tables(engine, conn) -> None:
                 "CREATE UNIQUE INDEX IF NOT EXISTS ix_backup_disks_fs_uuid ON backup_disks(fs_uuid)",
             ]),
             ("backup_runs", backup_zfs.BackupRun, []),
+            ("pc_backup_entries", pc_backup.PcBackupEntry, []),
         ]
         inspector = inspect(engine)
         for tbl, model, index_ddl in backup_specs:
