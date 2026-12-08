@@ -41,6 +41,7 @@ class HeartbeatReport(BaseModel):
     token: str = ""
     status: str = "unknown"
     bytes: Optional[int] = None
+    changed_bytes: Optional[int] = None
     error: Optional[str] = None
 
 
@@ -144,6 +145,7 @@ async def heartbeat(
         entry,
         status=body.status,
         bytes_transferred=body.bytes,
+        changed_bytes=body.changed_bytes,
         error=body.error,
     )
     return {"ok": True}
