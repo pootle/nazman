@@ -26,3 +26,6 @@ htmlcov/
 
 # OS / editor
 .DS_Store
+
+# Local tooling config (machine-specific provider endpoints)
+opencode.json
