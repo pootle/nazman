@@ -18,8 +18,10 @@ function escapeHtml(text) {
 // modal in the header. The server is the source of truth; toasts are still
 // shown instantly and fall back to toast-only when the journal is unreachable.
 
-// Alert function
-function showAlert(message, type = 'success', duration = 3000) {
+// Alert function. Completion toasts for work the server already journals
+// (backups, restores) pass { mirror: false } so the journal keeps a single,
+// detailed entry instead of a duplicate zero-value "ui" one.
+function showAlert(message, type = 'success', duration = 3000, options = {}) {
     const alert = document.createElement('div');
     alert.className = `alert alert-${type}`;
     alert.textContent = message;
@@ -28,6 +30,8 @@ function showAlert(message, type = 'success', duration = 3000) {
     setTimeout(() => {
         alert.remove();
     }, duration);
+
+    if (options.mirror === false) return;
 
     if (typeof api !== 'undefined' && api.postNotification) {
         const level = ['success', 'warning', 'error', 'info'].includes(type) ? type : 'info';
@@ -100,7 +104,7 @@ async function clearMessageHistory() {
     refreshNotificationBadge();
 }
 
-// Format a millisecond duration as human-readable (e.g. 1h 2m 3s).
+// Format a millisecond duration as human-readable (e.g. 45s, 3m 5s, 2h 10m, 3d 4h).
 function formatDuration(ms) {
     if (ms == null) return '';
     const total = Math.round(ms / 1000);
@@ -109,7 +113,8 @@ function formatDuration(ms) {
     const secs = total % 60;
     if (mins < 60) return `${mins}m ${secs}s`;
     const hours = Math.floor(mins / 60);
-    return `${hours}h ${mins % 60}m`;
+    if (hours < 24) return `${hours}h ${mins % 60}m`;
+    return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
 // Format bytes to human readable
@@ -143,6 +148,37 @@ function formatDate(dateString) {
     if (!dateString) return 'Never';
     const date = toLocalDate(dateString);
     return date ? date.toLocaleString() : String(dateString);
+}
+
+// Backup-disk watcher events (removed / returned / replaced / ...)
+const DISK_EVENT_TEXT = {
+    removed: 'was removed',
+    returned: 'was reconnected',
+    replaced: 'was replaced by a different disk',
+    changed: 'has a different filesystem than declared',
+    restored: 'was reconnected (declared volume)',
+};
+
+function renderDiskEvents(el, events, limit, title) {
+    if (!el) return;
+    const list = (events || []).slice(0, limit || 10);
+    if (!list.length) {
+        el.innerHTML = '';
+        el.style.display = 'none';
+        return;
+    }
+    el.style.display = '';
+    const heading = title === null ? '' :
+        `<div class="disk-events-title"><i class="fas fa-clock-rotate-left"></i> ${title || 'Recent backup disk events'}</div>`;
+    el.innerHTML = heading + list.map(ev => {
+        const when = ev.at ? formatDate(ev.at) : '';
+        const detail = ev.detail ? ` — ${escapeHtml(ev.detail)}` : '';
+        const text = DISK_EVENT_TEXT[ev.kind] || ev.kind;
+        return `<div class="disk-event disk-event-${escapeHtml(ev.kind)}">` +
+            `<strong>${escapeHtml(ev.label || 'disk #' + ev.backup_disk_id)}</strong> ${text}${detail}` +
+            (when ? ` <span class="text-muted">${when}</span>` : '') +
+            `</div>`;
+    }).join('');
 }
 
 // Create loading element

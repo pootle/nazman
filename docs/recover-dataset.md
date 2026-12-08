@@ -8,7 +8,7 @@ options, in order of speed:
 2. **Restore from backup disk** — pull a dataset from a stream file already on
    a mounted backup disk, even on a fresh server.
 
-> **Info:** Both options work on the **Backup** page and both **overwrite the
+> **Info:** Both options work on the **NAS Backup** page and both **overwrite the
 
 > target dataset** with the backup stream. If the dataset still has data you
 > want, snapshot it first (`zfs snapshot` or NAZMan's Snapshot page).

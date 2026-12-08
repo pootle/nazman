@@ -49,12 +49,40 @@ async def test_get_pool_members_parses_partitioned_by_id_vdevs():
     async def fake_run_zpool(*args, **kwargs):
         return (status_json, "", 0)
 
-    with patch("nazman.managers.zfs_manager.run_zpool", side_effect=fake_run_zpool):
+    with patch("nazman.utils.zfs_query.run_zpool", side_effect=fake_run_zpool):
         members = await zfs_manager.get_pool_members()
 
     assert members == {
         "/dev/disk/by-id/ata-X-part1": "allhdd",
         "/dev/disk/by-id/ata-Y-part1": "allhdd",
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_pool_members_includes_special_log_cache_vdevs():
+    """special/log/cache leaves live under separate top-level keys in zpool status -j."""
+    status_json = (
+        '{"pools": {"tank": {"state": "ONLINE", "vdevs": {"tank": '
+        '{"name": "tank", "vdev_type": "root", "vdevs": {"sda": '
+        '{"name": "sda", "vdev_type": "disk", "path": "/dev/sda"}}}}, '
+        '"special": {"special-0": {"name": "special-0", "vdev_type": "mirror", "vdevs": '
+        '{"nvme0n1p4": {"name": "nvme0n1p4", "vdev_type": "disk", '
+        '"path": "/dev/disk/by-id/nvme-A-part4"}}}}, '
+        '"log": {"log-0": {"name": "log-0", "vdev_type": "mirror", "vdevs": '
+        '{"nvme1n1p4": {"name": "nvme1n1p4", "vdev_type": "disk", '
+        '"path": "/dev/disk/by-id/nvme-B-part4"}}}}}}}'
+    )
+
+    async def fake_run_zpool(*args, **kwargs):
+        return (status_json, "", 0)
+
+    with patch("nazman.utils.zfs_query.run_zpool", side_effect=fake_run_zpool):
+        members = await zfs_manager.get_pool_members()
+
+    assert members == {
+        "/dev/sda": "tank",
+        "/dev/disk/by-id/nvme-A-part4": "tank",
+        "/dev/disk/by-id/nvme-B-part4": "tank",
     }
 
 

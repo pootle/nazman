@@ -11,10 +11,12 @@ nazman/models/__init__.py
 nazman/models/disk.py
 nazman/models/pool.py
 nazman/models/backup_zfs.py
+nazman/models/pc_backup.py
 nazman/models/scheduler.py
 nazman/models/alert.py
 nazman/managers/__init__.py
 nazman/managers/disk_manager.py
+nazman/managers/disk_jobs.py
 nazman/managers/zfs_manager.py
 nazman/managers/nfs_manager.py
 nazman/managers/backup_manager.py
@@ -25,8 +27,10 @@ nazman/managers/metrics_manager.py
 nazman/managers/metrics_store.py
 nazman/managers/smb_manager.py
 nazman/managers/alert_manager.py
+nazman/managers/disk_watch_manager.py
 nazman/services/__init__.py
 nazman/services/backup_group_service.py
+nazman/services/pc_backup_service.py
 nazman/services/destruction.py
 nazman/services/disk_view.py
 nazman/services/system_restore.py
@@ -47,7 +51,9 @@ nazman/utils/devices.py
 nazman/utils/zfs_query.py
 nazman/utils/backup_manifest.py
 nazman/utils/provisioning.py
+nazman/utils/temperature.py
 nazman/utils/paths.py
+nazman/utils/bulkio.py
 nazman/utils/telegram.py
 nazman/api/__init__.py
 nazman/api/auth.py
@@ -58,6 +64,7 @@ nazman/api/nfs.py
 nazman/api/snapshots.py
 nazman/api/backup.py
 nazman/api/backup_groups.py
+nazman/api/pc_backups.py
 nazman/api/zfs_backup.py
 nazman/api/system_restore.py
 nazman/api/system.py
@@ -85,6 +92,8 @@ templates/nfs.html
 templates/snapshots.html
 templates/backup.html
 templates/restore.html
+templates/pc_backups.html
+templates/pc_backup_guide.html
 templates/settings.html
 templates/dashboard.html
 templates/base.html
@@ -99,9 +108,13 @@ docs/datasets.md
 docs/shares.md
 docs/snapshots.md
 docs/backup.md
+docs/pc-backup.md
+docs/pc-backup-user.md
+docs/pc-backup-user-windows.md
 docs/restore.md
 docs/alerts.md
 docs/disk-failure.md
+docs/disk-lifecycle.md
 docs/recover-dataset.md
 docs/recover-system.md
 docs/install-update.md

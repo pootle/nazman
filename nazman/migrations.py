@@ -26,6 +26,7 @@ def run_migrations(engine, conn) -> None:
     _drop_obsolete_tables(conn)
     _rebuild_disks_table(engine, conn)
     _enforce_disk_serial_uniqueness(conn)
+    _add_disk_test_columns(engine, conn)
     _reset_legacy_backup_tables(engine, conn)
     migrate_backup_tables(engine, conn)
 
@@ -153,6 +154,27 @@ def _enforce_disk_serial_uniqueness(conn) -> None:
         conn.rollback()
 
 
+def _add_disk_test_columns(engine, conn) -> None:
+    """Add the disk test/disposal knowledge columns to an existing disks table.
+
+    Idempotent ADD COLUMN surgery for installs predating the take-on/dispose
+    feature; runs after any disks-table rebuild so legacy databases pick the
+    columns up too.
+    """
+    try:
+        existing = {c["name"] for c in inspect(engine).get_columns("disks")}
+        for name, ddl in (
+            ("last_test_at", "ALTER TABLE disks ADD COLUMN last_test_at DATETIME"),
+            ("last_test_result", "ALTER TABLE disks ADD COLUMN last_test_result VARCHAR"),
+            ("lifecycle_used", "ALTER TABLE disks ADD COLUMN lifecycle_used INTEGER"),
+        ):
+            if name not in existing:
+                conn.execute(text(ddl))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+
+
 def migrate_backup_tables(engine, conn) -> None:
     """Add columns and unique keys to backup tables that already exist.
 
@@ -162,9 +184,11 @@ def migrate_backup_tables(engine, conn) -> None:
     keys are re-created idempotently so dedup guarantees hold even on
     pre-existing tables.  The pre-rotation tables are wiped by
     ``_reset_legacy_backup_tables`` first, so they never reach this loop.
+    ``pc_backup_entries`` is covered too, so installs predating the
+    platform/SMB-account columns pick them up here.
     """
     try:
-        from .models import backup_zfs
+        from .models import backup_zfs, pc_backup
         backup_specs = [
             ("backup_groups", backup_zfs.BackupGroup, [
                 "CREATE UNIQUE INDEX IF NOT EXISTS ix_backup_groups_name ON backup_groups(name)",
@@ -183,6 +207,7 @@ def migrate_backup_tables(engine, conn) -> None:
                 "CREATE UNIQUE INDEX IF NOT EXISTS ix_backup_disks_fs_uuid ON backup_disks(fs_uuid)",
             ]),
             ("backup_runs", backup_zfs.BackupRun, []),
+            ("pc_backup_entries", pc_backup.PcBackupEntry, []),
         ]
         inspector = inspect(engine)
         for tbl, model, index_ddl in backup_specs:

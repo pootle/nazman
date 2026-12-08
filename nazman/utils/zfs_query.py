@@ -6,7 +6,8 @@ Centralising them here keeps the ZFS CLI surface in one auditable place and
 removes the duplicated parse loops that previously drifted apart.
 """
 
-from typing import Dict, List, Optional
+import json
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .commands import run_command, run_zfs, run_zpool
 from .devices import normalize_base_name
@@ -18,6 +19,33 @@ async def dataset_exists(dataset_name: str) -> bool:
         "list", "-H", "-o", "name", dataset_name, check=False, op="read"
     )
     return rc == 0 and dataset_name in stdout.split()
+
+
+async def dataset_mountpoint(dataset_name: str) -> Optional[str]:
+    """The dataset's live mountpoint, or ``None`` when it has none.
+
+    Custom mountpoints (``zfs set mountpoint=/fast``) are common, so callers
+    must never assume ``/<dataset>``. ``none``/``legacy`` have no managed path.
+    """
+    stdout, _, rc = await run_zfs(
+        "get", "-H", "-o", "value", "mountpoint", dataset_name,
+        check=False, op="read",
+    )
+    if rc != 0:
+        return None
+    value = stdout.strip()
+    if not value or value in ("-", "none", "legacy"):
+        return None
+    return value
+
+
+async def dataset_mounted(dataset_name: str) -> bool:
+    """Whether ZFS currently reports the dataset as mounted."""
+    stdout, _, rc = await run_zfs(
+        "get", "-H", "-o", "value", "mounted", dataset_name,
+        check=False, op="read",
+    )
+    return rc == 0 and stdout.strip() == "yes"
 
 
 async def all_filesystem_names() -> List[str]:
@@ -110,6 +138,52 @@ def pool_member_for_disk(pool_members: Dict[str, str], disk) -> Optional[str]:
 def pools_for_disk(pool_members: Dict[str, str], disk) -> List[str]:
     """Every distinct pool that owns ``disk`` (whole disk or any of its partitions)."""
     return pools_for_by_id(pool_members, disk.by_id if disk else None)
+
+
+def iter_vdev_disks(vdev: Dict[str, Any]) -> Iterator[Tuple[Dict[str, Any], Optional[str], Optional[str]]]:
+    """Yield ``(leaf, path, name)`` for every leaf disk entry in a vdev tree."""
+    kind = vdev.get("type") or vdev.get("vdev_type")
+    if kind == "disk":
+        yield vdev, vdev.get("path"), vdev.get("name")
+    children = vdev.get("vdevs", {})
+    if isinstance(children, dict):
+        for child in children.values():
+            yield from iter_vdev_disks(child)
+    elif isinstance(children, list):
+        for child in children:
+            yield from iter_vdev_disks(child)
+
+
+async def pool_member_paths() -> Dict[str, str]:
+    """Map every leaf device used by imported pools to its pool name.
+
+    Keys are the device paths reported by ``zpool status -j`` (stable
+    by-id whole-disk paths or ``-partN`` partition paths), so partitioned
+    pool members are matched exactly rather than via whole-disk identity.
+    Special/log/cache leaves live under separate top-level keys in the
+    status JSON and are included too.  Returns ``{}`` on any failure.
+    """
+    members: Dict[str, str] = {}
+    try:
+        stdout, _, rc = await run_zpool("status", "-j", check=False, op="read")
+        if rc != 0:
+            return members
+        data = json.loads(stdout)
+        pools = data.get("pools", {})
+        if not isinstance(pools, dict):
+            return members
+        for pool_name, pool_data in pools.items():
+            trees = [pool_data.get("vdevs", {})]
+            trees.extend(pool_data.get(key, {}) for key in ("special", "log", "cache"))
+            for tree in trees:
+                if not isinstance(tree, dict):
+                    continue
+                for vdev in tree.values():
+                    for leaf, path, name in iter_vdev_disks(vdev):
+                        members.setdefault(path or name, pool_name)
+        return members
+    except Exception:
+        return {}
 
 
 def pool_vdev_bases(

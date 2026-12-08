@@ -81,7 +81,7 @@ DKMS build fails against a newly-shipped kernel, see
 ## Second-machine backup service
 
 A lower-power machine (e.g. a Raspberry Pi) can run NAZMan purely as a **backup
-service**: install it, declare the external backup disks on the **Backup** page,
+service**: install it, declare the external backup disks on the **NAS Backup** page,
 and it receives streams from your main NAS. No pools are required on the
 service itself.
 

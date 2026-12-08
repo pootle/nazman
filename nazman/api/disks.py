@@ -5,11 +5,15 @@ from pydantic import BaseModel
 
 from ..database import get_db
 from ..auth import get_current_user
+from ..managers.disk_jobs import DiskJobManager
 from ..managers.disk_manager import DiskManager
+from ..managers.disk_watch_manager import DiskWatchManager
 from ..models.disk import Disk
 from ..services.disk_view import DiskViewService
-from ..utils.exceptions import DiskError, NotFoundError
-from ..wiring import get_disk_manager, get_disk_view_service
+from ..utils.exceptions import ConflictError, DiskError, NotFoundError
+from ..wiring import (
+    get_disk_job_manager, get_disk_manager, get_disk_view_service, get_disk_watch,
+)
 
 router = APIRouter(prefix="/api/disks", tags=["disks"], dependencies=[Depends(get_current_user)])
 
@@ -29,11 +33,16 @@ class DiskResponse(BaseModel):
     device_path: Optional[str] = None
     partition_count: int = 0
     free_percent: Optional[int] = None
-    role: str = "unused"
+    role: str = "unknown"
     role_detail: Optional[str] = None
     pools: List[str] = []
     backup_state: Optional[str] = None
     zfs_errors: Optional[dict] = None
+    power: Optional[dict] = None
+    last_test_at: Optional[str] = None
+    last_test_result: Optional[str] = None
+    lifecycle_used: Optional[int] = None
+    job: Optional[dict] = None
 
     model_config = {"from_attributes": True}
 
@@ -60,6 +69,11 @@ class DiskResponse(BaseModel):
             pools=view.get("pools") or [],
             backup_state=view["backup_state"],
             zfs_errors=view["zfs_errors"],
+            power=view.get("power"),
+            last_test_at=disk.last_test_at.isoformat() if disk.last_test_at else None,
+            last_test_result=disk.last_test_result,
+            lifecycle_used=disk.lifecycle_used,
+            job=view.get("job"),
         )
 
     @classmethod
@@ -79,6 +93,9 @@ class DiskResponse(BaseModel):
             status=disk.status,
             device_name=entry.get("device_name") or get_device_name(disk),
             device_path=entry.get("device_path") or get_device_path(disk),
+            last_test_at=disk.last_test_at.isoformat() if disk.last_test_at else None,
+            last_test_result=disk.last_test_result,
+            lifecycle_used=disk.lifecycle_used,
         )
 
 
@@ -119,15 +136,41 @@ class BatchPartitionRequest(BaseModel):
     partitions: List[PartitionRequest]
 
 
+class DiskTestRequest(BaseModel):
+    """Options for a take-on test of an unknown disk."""
+    two_pattern: bool = True  # 0x55 then 0xAA full-surface passes (HDDs)
+    retain_knowledge: bool = True  # persist result/lifecycle to the disk row
+
+
+class DiskWipeRequest(BaseModel):
+    """Options for a disposal wipe of an unknown disk."""
+    retain_knowledge: bool = False  # keep test/lifecycle knowledge after success
+
+
 @router.get("/", response_model=List[DiskResponse])
 async def list_disks(
     db: Session = Depends(get_db),
     disk_view: DiskViewService = Depends(get_disk_view_service),
+    disk_jobs: DiskJobManager = Depends(get_disk_job_manager),
 
 ):
     """List all discovered disks."""
     views = await disk_view.list_disks(db)
-    return [DiskResponse.from_view(v) for v in views]
+    responses = []
+    for v in views:
+        response = DiskResponse.from_view(v)
+        response.job = disk_jobs.job_view(v["disk"].id)
+        responses.append(response)
+    return responses
+
+
+@router.get("/watch")
+async def disk_watch(
+    watch: DiskWatchManager = Depends(get_disk_watch),
+):
+    """Snapshot of the disk watcher: backup-disk transition events and the
+    spin-down configuration/state per disk (empty until the first tick)."""
+    return {"events": watch.recent_events(), "spindown": watch.power_report()}
 
 
 @router.get("/{disk_id}", response_model=DiskResponse)
@@ -135,10 +178,13 @@ async def get_disk(
     disk_id: int,
     db: Session = Depends(get_db),
     disk_view: DiskViewService = Depends(get_disk_view_service),
+    disk_jobs: DiskJobManager = Depends(get_disk_job_manager),
 
 ):
     """Get disk by ID."""
-    return DiskResponse.from_view(await disk_view.get_disk(db, disk_id))
+    response = DiskResponse.from_view(await disk_view.get_disk(db, disk_id))
+    response.job = disk_jobs.job_view(disk_id)
+    return response
 
 
 @router.get("/{disk_id}/health")
@@ -300,18 +346,65 @@ async def drop_disk(
     return await disk_manager.drop_disk(db, disk_id)
 
 
+@router.post("/{disk_id}/test")
+async def start_disk_test(
+    disk_id: int,
+    request: DiskTestRequest,
+    db: Session = Depends(get_db),
+    disk_jobs: DiskJobManager = Depends(get_disk_job_manager),
+
+):
+    """Start a background take-on test of an unknown disk.
+
+    HDDs get a full-surface write/verify cycle (0x55 then 0xAA by default);
+    SSDs/NVMe get a SMART check plus lifecycle-used extraction.  Returns the
+    live job view; a second start while one runs yields 409.
+    """
+    try:
+        return await disk_jobs.start_test(
+            db, disk_id,
+            two_pattern=request.two_pattern,
+            retain_knowledge=request.retain_knowledge,
+        )
+    except ConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except DiskError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @router.post("/{disk_id}/secure-wipe")
 async def secure_wipe_disk(
     disk_id: int,
+    request: DiskWipeRequest,
     db: Session = Depends(get_db),
-    disk_manager: DiskManager = Depends(get_disk_manager),
+    disk_jobs: DiskJobManager = Depends(get_disk_job_manager),
 
 ):
-    """Securely wipe a disk using media-appropriate method."""
+    """Start a background disposal wipe of an unknown disk.
+
+    Native erase first (NVMe format --ses=1 / ATA security erase), with
+    blkdiscard or a full zeros write as fallback, then a sampled verification
+    reporting whether residual data was found.  Returns the live job view.
+    """
     try:
-        return await disk_manager.secure_wipe_disk(db, disk_id)
+        return await disk_jobs.start_wipe(db, disk_id, retain_knowledge=request.retain_knowledge)
+    except ConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except DiskError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{disk_id}/cancel-job")
+async def cancel_disk_job(
+    disk_id: int,
+    disk_jobs: DiskJobManager = Depends(get_disk_job_manager),
+
+):
+    """Cancel the running Test/Wipe job for a disk."""
+    try:
+        return disk_jobs.cancel(disk_id)
+    except NotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 
 @router.post("/{disk_id}/resurrect")

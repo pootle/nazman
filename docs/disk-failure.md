@@ -17,7 +17,7 @@ failing disk is replaced; a stripe takes the whole pool down with one disk.
 
 > **Info:** If only the SMART *health* is worrying but the device still
 
-> responds, back the data up now (see [Set Up Backups](backup)) *before* the
+> responds, back the data up now (see [Set Up NAS Backups](backup)) *before* the
 > disk goes read-only.
 
 ## Step 1 — Identify the failing disk

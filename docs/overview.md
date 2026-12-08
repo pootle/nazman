@@ -18,8 +18,9 @@ Installing or updating NAZMan itself is covered by [Install & Update](install-up
 | **Datasets** | Create and configure ZFS datasets (compression, quotas, record size) |
 | **NFS / SMB** | Share datasets over the network, restrict clients, pause/remove shares |
 | **Snapshots** | Take and destroy point-in-time snapshots of datasets |
-| **Backup** | Full/incremental dataset backups to external disks, with the configuration captured on each volume |
-| **Restore** | Restore configuration/datasets and rebuild a complete system from the backup disks |
+| **NAS Backup** | Full/incremental dataset backups to external disks, with the configuration captured on each volume |
+| **PC Backups** | Per-user, per-PC file backups over NFS: generated client script, snapshot on finish, retention |
+| **NAS Restore** | Restore configuration/datasets and rebuild a complete system from the backup disks |
 | **Command Log** | Every command NAZMan runs, with success/failure status (useful when diagnosing) |
 | **Settings** | System information card |
 
@@ -32,9 +33,10 @@ These pages are covered in detail next:
 2. [Create a dataset](datasets) — carve storage out of the pool with compression
    and quotas.
 3. [Share data](shares) — expose datasets over NFS and/or SMB.
-4. [Set up backups](backup) — declare an external backup disk (it is seeded
+4. [Set up NAS backups](backup) — declare an external backup disk (it is seeded
    with the configuration automatically) and schedule dataset backups. Use
-   [Restore](restore) to recover or rebuild.
+   [NAS Restore](restore) to recover or rebuild. To also back up files from
+   your PCs, see [Set up PC backups](pc-backup).
 5. [Install & Update](install-update) — install NAZMan on a new host or update
    the running service.
 

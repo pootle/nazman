@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}NAZMan{% endblock %}</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=8">
+    <link rel="stylesheet" href="/static/css/style.css?v=12">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     {% block head_extra %}{% endblock %}
 </head>
@@ -67,13 +67,19 @@
                 <li class="nav-item">
                     <a href="/backup" class="nav-link {% if request.url.path == '/backup' %}active{% endif %}">
                         <i class="fas fa-save"></i>
-                        <span>Backup</span>
+                        <span>NAS Backup</span>
+                    </a>
+                </li>
+                <li class="nav-item">
+                    <a href="/pc-backups" class="nav-link {% if request.url.path == '/pc-backups' %}active{% endif %}">
+                        <i class="fas fa-laptop"></i>
+                        <span>PC Backups</span>
                     </a>
                 </li>
                 <li class="nav-item">
                     <a href="/restore" class="nav-link {% if request.url.path == '/restore' %}active{% endif %}">
                         <i class="fas fa-rotate-left"></i>
-                        <span>Restore</span>
+                        <span>NAS Restore</span>
                     </a>
                 </li>
                 <li class="nav-item">
@@ -187,11 +193,11 @@
         </div>
     </div>
 
-    <script src="/static/js/charts.js?v=3"></script>
-    <script src="/static/js/api.js?v=7"></script>
-    <script src="/static/js/components.js?v=6"></script>
-    <script src="/static/js/app.js?v=6"></script>
-    <script src="/static/js/details.js?v=2"></script>
+    <script src="/static/js/charts.js?v=4"></script>
+    <script src="/static/js/api.js?v=11"></script>
+    <script src="/static/js/components.js?v=8"></script>
+    <script src="/static/js/app.js?v=8"></script>
+    <script src="/static/js/details.js?v=3"></script>
     {% block scripts %}{% endblock %}
 </body>
 </html>

@@ -6,6 +6,8 @@ from .smb import router as smb_router
 from .snapshots import router as snapshots_router
 from .backup import router as backup_router
 from .backup_groups import router as backup_groups_router
+from .pc_backups import router as pc_backups_router
+from .pc_backups import heartbeat_router as pc_backup_heartbeat_router
 from .zfs_backup import router as zfs_backup_router
 from .system_restore import router as system_restore_router
 from .system import router as system_router, health_router
@@ -24,6 +26,8 @@ __all__ = [
     "snapshots_router",
     "backup_router",
     "backup_groups_router",
+    "pc_backups_router",
+    "pc_backup_heartbeat_router",
     "zfs_backup_router",
     "system_restore_router",
     "system_router",

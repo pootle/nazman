@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
-{% block title %}Backup - NAZMan{% endblock %}
-{% block page_title %}Backup{% endblock %}
+{% block title %}NAS Backup - NAZMan{% endblock %}
+{% block page_title %}NAS Backup{% endblock %}
 
 {% block content %}
 <div class="backup-page">
@@ -11,9 +11,13 @@
         later runs send only what changed. Full and incremental runs are compact ZFS snapshot-streams.</p>
 
     <!-- Backup Disks -->
-    <div class="card">
+    <div class="card" id="backup-disks-card">
         <div class="card-header">
-            <h2><i class="fas fa-hdd"></i> Backup Disks</h2>
+            <h2 class="card-toggle" onclick="toggleBackupDisks()" title="Collapse or expand this section">
+                <i class="fas fa-hdd"></i> Backup Disks
+                <i class="fas fa-chevron-down" id="backup-disks-toggle-icon"></i>
+                <span id="backup-disks-warn" class="status-faulted" style="display:none"></span>
+            </h2>
             <button class="btn btn-secondary" onclick="loadBackupDisks()">
                 <i class="fas fa-sync-alt"></i> Refresh
             </button>
@@ -23,6 +27,7 @@
             <button class="btn btn-primary" style="margin-top:12px;" onclick="openDeclareDisk()">
                 <i class="fas fa-plus"></i> Declare New Backup Disk
             </button>
+            <div id="backup-disk-events" style="display:none"></div>
         </div>
     </div>
 
@@ -122,6 +127,21 @@
         </div>
     </div>
 </div>
+
+<div id="set-backups-modal" class="modal" style="display:none;">
+    <div class="modal-content" style="max-width:760px">
+        <div class="modal-header">
+            <h3 id="set-backups-title">Set Backups</h3>
+            <button class="close" onclick="hideModal('set-backups-modal')">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div id="set-backups-body"><p class="loading">Loading backups...</p></div>
+        </div>
+        <div class="modal-actions">
+            <button class="btn btn-secondary" onclick="hideModal('set-backups-modal')">Close</button>
+        </div>
+    </div>
+</div>
 <div id="group-modal" class="modal" style="display:none;">
     <div class="modal-content" style="max-width:600px">
         <div class="modal-header">
@@ -177,8 +197,9 @@
             <button class="close" onclick="hideSetModal()">&times;</button>
         </div>
         <div class="modal-body">
-            <p class="text-muted">A set is a ring of backup disks used in turn. Position decides the order the
-                sets are used; the next set is chosen when one is full.</p>
+            <p class="text-muted">A set is a chain of backup disks. Sets are used one per backup, in
+                position order, wrapping around — each set keeps its own full-plus-incremental
+                chain and can restore to its most recent backup on its own.</p>
             <label for="set-label" class="form-label" style="display:block;margin-bottom:4px;">Label</label>
             <input id="set-label" class="form-control" type="text" maxlength="100" placeholder="e.g. 2026-01">
             <label for="set-position" class="form-label" style="display:block;margin:12px 0 4px;">Position</label>
@@ -216,11 +237,33 @@ let usedDisks = [];
 
 async function loadZfsBackup() {
     // The group panel offers backup disks when building a set, so disks load first.
+    initBackupDisksCollapse();
     await loadBackupDisks();
     await Promise.all([
         loadBackupGroups(),
         loadBackupSessions()
     ]);
+}
+
+const BACKUP_DISKS_COLLAPSED_KEY = 'nazman.backup-disks-collapsed';
+
+function toggleBackupDisks(force) {
+    const card = document.getElementById('backup-disks-card');
+    if (!card) return;
+    const collapsed = force === undefined ? !card.classList.contains('card-collapsed') : force;
+    card.classList.toggle('card-collapsed', collapsed);
+    const icon = document.getElementById('backup-disks-toggle-icon');
+    if (icon) {
+        icon.classList.toggle('fa-chevron-down', !collapsed);
+        icon.classList.toggle('fa-chevron-right', collapsed);
+    }
+    try { localStorage.setItem(BACKUP_DISKS_COLLAPSED_KEY, collapsed ? '1' : '0'); } catch (e) { /* private browsing */ }
+}
+
+function initBackupDisksCollapse() {
+    let saved = null;
+    try { saved = localStorage.getItem(BACKUP_DISKS_COLLAPSED_KEY); } catch (e) { /* private browsing */ }
+    toggleBackupDisks(saved !== '0');
 }
 
 function formatBytes(n) {
@@ -255,7 +298,19 @@ async function loadBackupDisks() {
         return;
     }
     renderBackupDisks();
+    loadBackupDiskEvents();
     scheduleDisksPoll();
+}
+
+async function loadBackupDiskEvents() {
+    const el = document.getElementById('backup-disk-events');
+    if (!el) return;
+    try {
+        const w = await api.getDiskWatch();
+        renderDiskEvents(el, w.events, 10, 'Recent backup disk events');
+    } catch (e) {
+        el.style.display = 'none';
+    }
 }
 
 const BACKUP_STATUS_LABELS = {
@@ -290,6 +345,12 @@ function backupStatusBadge(status) {
 
 function renderBackupDisks() {
     const c = document.getElementById('backup-disks');
+    const warn = backupDisks.filter(d => ['offline', 'mismatch', 'full'].includes(d.status)).length;
+    const warnEl = document.getElementById('backup-disks-warn');
+    if (warnEl) {
+        warnEl.textContent = warn ? `${warn} need attention` : '';
+        warnEl.style.display = warn ? '' : 'none';
+    }
     if (backupDisks.length === 0) {
         c.innerHTML = createEmptyState('No backup disks declared yet.');
         return;
@@ -359,6 +420,56 @@ function renderManifest(m) {
         ${datasets.length ? datasets.map(d => `<div class="manifest-line"><code>${escapeHtml(d.name)}</code> <small class="text-muted">${(d.backups || []).length} stream(s)</small></div>`).join('') : '<p class="text-muted">None recorded.</p>'}
         <h4 style="margin:14px 0 6px">Config bundles (${configs.length})</h4>
         ${configs.length ? configs.map(c => `<div class="manifest-line"><code>${escapeHtml(c.id)}</code> <small class="text-muted">${formatDate(c.created_at)}</small></div>`).join('') : '<p class="text-muted">None recorded.</p>'}
+    `;
+}
+
+async function showSetBackups(groupId, setId) {
+    const set = (backupGroups || []).flatMap(g => g.sets || []).find(s => s.id === setId);
+    const label = set ? `Set ${(set.position || 0) + 1}${set.label ? ' ' + set.label : ''}` : 'Set Backups';
+    document.getElementById('set-backups-title').textContent = 'Backups — ' + label;
+    showModal('set-backups-modal');
+    const body = document.getElementById('set-backups-body');
+    body.innerHTML = createLoading();
+    try {
+        const data = await api.getSetBackups(groupId, setId);
+        renderSetBackups(data);
+    } catch (e) {
+        body.innerHTML = createErrorState('Failed to load backups: ' + e.message);
+    }
+}
+
+function runStatusText(status) {
+    if (status === 'failed') return '<span class="status-faulted">failed</span>';
+    if (status === 'skipped') return '<span class="text-muted">skipped</span>';
+    return status || '';
+}
+
+function renderSetBackups(data) {
+    const runs = data.backups || [];
+    const rows = runs.map(b => `<tr>
+        <td>${formatDate(b.started_at)}</td>
+        <td><code>${escapeHtml(b.dataset)}</code></td>
+        <td>${b.type}${b.promoted_from ? ` <small class="text-muted">(promoted from ${escapeHtml(b.promoted_from)})</small>` : ''}</td>
+        <td>${formatBytes(b.size_bytes)}</td>
+        <td>${runStatusText(b.status)}</td>
+    </tr>`).join('');
+    const config = (data.config_backups || []).map(c => {
+        const name = escapeHtml(c.label || ('Disk ' + c.disk_id));
+        if (c.error) return `<p class="text-muted">${name}: ${escapeHtml(c.error)}</p>`;
+        if (!c.bundles) return `<p class="text-muted">${name}: unavailable</p>`;
+        if (!c.bundles.length) return `<p class="text-muted">${name}: no config bundles</p>`;
+        return `<p class="text-muted" style="margin:8px 0 4px;">${name}</p>` +
+            c.bundles.map(b => `<div class="manifest-line"><small class="text-muted">${formatDate(b.created_at)}</small> — ${escapeHtml(b.message || '')}</div>`).join('');
+    }).join('');
+    document.getElementById('set-backups-body').innerHTML = `
+        <h4 style="margin:0 0 6px">Data backups (${runs.length})</h4>
+        ${runs.length ? `<table class="data-table">
+            <thead><tr><th>Date</th><th>Dataset</th><th>Type</th><th>Size</th><th>Status</th></tr></thead>
+            <tbody>${rows}</tbody>
+        </table>
+        <p class="text-muted">${formatBytes(data.total_bytes || 0)} written in total</p>` : '<p class="text-muted">No backups written to this set yet.</p>'}
+        <h4 style="margin:14px 0 6px">Config bundles</h4>
+        ${config || '<p class="text-muted">No disks in this set.</p>'}
     `;
 }
 
@@ -564,7 +675,7 @@ async function loadBackupGroups() {
     try {
         backupGroups = await api.listBackupGroups();
         renderBackupGroups();
-        if (backupSessions.some(s => s.status === 'running')) scheduleSessionsPoll();
+        if (backupSessions.some(s => s.status === 'running' || s.status === 'waiting')) scheduleSessionsPoll();
     } catch (e) {
         showError('backup-groups', 'Failed to load backup groups');
     }
@@ -574,12 +685,45 @@ function sessionStatusBadge(status) {
     if (status === 'success') return '<span class="status-online">success</span>';
     if (status === 'partial') return '<span class="status-unknown">partial</span>';
     if (status === 'running') return '<span class="status-running">running…</span>';
+    if (status === 'waiting') return '<span class="status-unknown">waiting for you</span>';
     return `<span class="status-faulted">${status}</span>`;
+}
+
+function sessionPromptPanel(s) {
+    if (s.status !== 'waiting' || !s.prompt) return '';
+    const p = s.prompt;
+    const buttons = {
+        retry: '<button class="btn btn-primary btn-sm" onclick="respondBackupPrompt(' + s.id + ', \'retry\')">Retry now</button>',
+        skip: '<button class="btn btn-secondary btn-sm" title="Leave this set out and back up to the next set in the ring (only possible before anything is written)" onclick="respondBackupPrompt(' + s.id + ', \'skip\')">Skip to next set</button>',
+        abort: '<button class="btn btn-danger btn-sm" title="End this backup; nothing rotates, the group keeps needing a disk, and the next run asks about the same set again" onclick="respondBackupPrompt(' + s.id + ', \'abort\')">Abort</button>',
+    };
+    const btns = (p.options || []).map(o => buttons[o]).filter(Boolean).join(' ');
+    return `<div class="backup-prompt">
+        <div><strong>Backup needs your attention</strong></div>
+        <p>${p.message || ''}</p>
+        <div class="sched-add" style="margin-top:6px;">${btns}</div>
+    </div>`;
+}
+
+async function respondBackupPrompt(sessionId, action) {
+    try {
+        await api.respondBackupSession(sessionId, action);
+        showAlert('Response sent — backup resuming', 'success', 2000, { mirror: false });
+        await Promise.all([loadBackupSessions(), loadBackupGroups()]);
+    } catch (e) {
+        showAlert(e.message || 'Could not send the response', 'error');
+    }
 }
 
 function setUsageView(set) {
     const total = set.total_bytes || 0;
     const free = set.free_bytes || 0;
+    if (!set.free_known) {
+        return `<div class="set-usage" title="Free space could not be read from this set's disks - check each disk's status below">
+            <div class="usage-bar"><div class="usage-fill usage-unknown"></div></div>
+            <small class="text-muted">free space unknown${total ? ' of ' + formatBytes(total) : ''}</small>
+        </div>`;
+    }
     const used = Math.max(total - free, 0);
     const pct = total ? Math.round((used / total) * 100) : 0;
     const danger = total && free / total < 0.1;
@@ -598,9 +742,9 @@ function setDisksView(group, set) {
         const name = d.label || d.fs_uuid || `Disk ${d.id}`;
         return `<tr>
             <td>${i + 1}</td>
-            <td>${d.is_active ? '<span class="badge badge-active">writing</span> ' : ''}<strong>${name}</strong>
+            <td>${d.is_active ? '<span class="badge badge-active">active</span> ' : ''}<strong>${name}</strong>
                 <br><small class="text-muted">${d.status || ''}${d.mounted ? ' · mounted' : ''}</small></td>
-            <td>${d.free_bytes != null ? formatBytes(d.free_bytes) : '—'}</td>
+            <td>${d.free_bytes == null ? '—' : (d.free_known ? formatBytes(d.free_bytes) : 'unknown')}</td>
             <td>
                 ${d.is_active ? '' : `<button class="btn btn-secondary btn-sm" title="Write to this disk from the next run on" onclick="setActiveDisk(${group.id}, ${set.id}, ${d.id})">Use</button>`}
                 <button class="btn btn-danger btn-sm" title="Remove this disk from the set (its backups stay on the disk)" onclick="removeSetDisk(${group.id}, ${set.id}, ${d.id})">Remove</button>
@@ -633,6 +777,7 @@ function setView(group, set) {
             <span style="flex:1"></span>
             ${set.is_active ? '' : `<button class="btn btn-secondary btn-sm" title="Use this set from the next run on" onclick="activateSet(${group.id}, ${set.id})">Make active</button>`}
             ${set.disk_count ? `<button class="btn btn-secondary btn-sm" title="Mark the current disk full and move to the next one in this set" onclick="advanceSet(${group.id}, ${set.id})">Disk full — next</button>` : ''}
+            <button class="btn btn-secondary btn-sm" title="Backups written to this set: dates, types, sizes, and the config bundles on its disks" onclick="showSetBackups(${group.id}, ${set.id})">Backups</button>
             <button class="btn btn-danger btn-sm" title="Delete this set (backups stay on the disks)" onclick="removeSet(${group.id}, ${set.id})">Delete</button>
         </div>
         ${setUsageView(set)}
@@ -669,6 +814,7 @@ function groupView(group) {
             <code>${(group.datasets || []).join('</code>, <code>')}</code>
         </div>
         ${blocked ? `<div class="text-muted" style="margin-bottom:8px;">Cannot back up yet: ${blocked}</div>` : ''}
+        ${last && last.status === 'waiting' ? sessionPromptPanel(last) : ''}
         ${last ? `<div class="text-muted" style="margin-bottom:8px;">Last session: ${sessionStatusBadge(last.status)} ${formatDate(last.completed_at || last.started_at)}
             ${last.notes ? ' — ' + last.notes : ''}</div>` : ''}
         ${sets || '<div class="text-muted">No backup sets yet.</div>'}
@@ -898,7 +1044,7 @@ async function loadBackupSessions() {
     try {
         backupSessions = await api.listAllBackupSessions();
         renderBackupSessions();
-        if (backupSessions.some(s => s.status === 'running')) scheduleSessionsPoll();
+        if (backupSessions.some(s => s.status === 'running' || s.status === 'waiting')) scheduleSessionsPoll();
     } catch (e) {
         showError('backup-sessions', 'Failed to load backup sessions');
     }
@@ -915,16 +1061,18 @@ function scheduleSessionsPoll() {
         for (const s of sessions) {
             if (prev.get(s.id) !== 'running') continue;
             if (s.status === 'success') {
-                showAlert(`${s.group_name} backup complete`, 'success');
+                showAlert(`${s.group_name} backup complete`, 'success', 3000, { mirror: false });
             } else if (s.status === 'partial') {
-                showAlert(`${s.group_name} backup finished with errors`, 'warning');
+                showAlert(`${s.group_name} backup finished with errors`, 'warning', 3000, { mirror: false });
             } else if (s.status === 'failed') {
-                showAlert(`${s.group_name} backup failed: ${s.error || 'unknown error'}`, 'error');
+                showAlert(`${s.group_name} backup failed: ${s.error || 'unknown error'}`, 'error', 3000, { mirror: false });
+            } else if (s.status === 'waiting') {
+                showAlert(`${s.group_name} backup needs your attention`, 'warning', 5000, { mirror: false });
             }
         }
         backupSessions = sessions;
         renderBackupSessions();
-        if (sessions.some(s => s.status === 'running')) {
+        if (sessions.some(s => s.status === 'running' || s.status === 'waiting')) {
             scheduleSessionsPoll();
         } else {
             await loadBackupGroups();
@@ -956,7 +1104,10 @@ function renderBackupSessions() {
         c.innerHTML = createEmptyState('No backup sessions yet.');
         return;
     }
-    c.innerHTML = `<table class="data-table">
+    const prompts = backupSessions
+        .filter(s => s.status === 'waiting')
+        .map(sessionPromptPanel).join('');
+    c.innerHTML = prompts + `<table class="data-table">
         <thead><tr>
             <th>Group</th><th>Status</th><th>Progress</th><th>Datasets</th><th>Written</th>
             <th>Set</th><th>Started</th>

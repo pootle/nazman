@@ -205,6 +205,21 @@ async def get_set(
         raise _fail(e)
 
 
+@router.get("/{group_id}/sets/{set_id}/backups")
+async def get_set_backups(
+    group_id: int,
+    set_id: int,
+    db: Session = Depends(get_db),
+    svc: BackupGroupService = Depends(get_backup_group_service),
+):
+    """A set's backup history: data runs with dates and sizes, plus the
+    config bundles captured on each of its disks."""
+    try:
+        return await svc.list_set_backups(db, set_id)
+    except Exception as e:
+        raise _fail(e)
+
+
 @router.patch("/{group_id}/sets/{set_id}")
 async def update_set(
     group_id: int,
@@ -359,5 +374,29 @@ async def list_all_sessions(
     """Session history across every group."""
     try:
         return await svc.list_sessions(db, limit=limit)
+    except Exception as e:
+        raise _fail(e)
+
+
+class RespondPromptRequest(BaseModel):
+    action: str = Field(..., min_length=1)
+
+
+@router.post("/sessions/{session_id}/respond")
+async def respond_session_prompt(
+    session_id: int,
+    body: RespondPromptRequest,
+    db: Session = Depends(get_db),
+    svc: BackupGroupService = Depends(get_backup_group_service),
+):
+    """Answer a session that paused to ask about an unusable backup set.
+
+    ``action`` is one of the options the session's ``prompt`` offered:
+    ``retry`` (after connecting or adding a disk), ``skip`` (move to the next
+    set, before anything has been written) or ``abort`` (end the session;
+    nothing rotates and the next run asks about the same set again).
+    """
+    try:
+        return await svc.respond_to_prompt(db, session_id, body.action)
     except Exception as e:
         raise _fail(e)

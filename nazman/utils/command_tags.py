@@ -31,4 +31,5 @@ VALID_STATUSES: FrozenSet[str] = frozenset({
     "failed",
     "timeout",
     "error",
+    "cancelled",
 })

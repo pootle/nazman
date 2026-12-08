@@ -9,11 +9,12 @@ from pathlib import Path
 from .config import get_settings, ensure_directories
 from .database import get_db_context, init_db
 from .utils.exceptions import NAZManError, NotFoundError
-from .utils.guide import guide_page_context
+from .utils.guide import guide_page_context, load_guide_md, render_guide_md
 from .wiring import get_container
 from .api import (
     disks_router, pools_router, datasets_router,
-    backup_groups_router, nfs_router, smb_router, snapshots_router,
+    backup_groups_router, pc_backups_router, pc_backup_heartbeat_router,
+    nfs_router, smb_router, snapshots_router,
     backup_router, zfs_backup_router,
     system_restore_router,
     system_router, health_router, metrics_router, auth_router, alerts_router,
@@ -49,6 +50,9 @@ async def lifespan(app: FastAPI):
     # Start the alert poller (no-op while alerting is disabled).
     await container.alerts.start()
 
+    # Start the disk watcher (backup-disk transitions + idle spin-down).
+    await container.watch.start()
+
     # Initialise + prune the persistent command log store.
     from .utils.command_log_store import command_log_store
     command_log_store.connect()
@@ -64,6 +68,7 @@ async def lifespan(app: FastAPI):
     await container.scheduler.stop()
     await container.metrics.stop()
     await container.alerts.stop()
+    await container.watch.stop()
     container.metrics_store.close()
 
     from .utils.command_log_store import command_log_store
@@ -119,6 +124,10 @@ app.include_router(smb_router)
 app.include_router(snapshots_router)
 app.include_router(backup_router)
 app.include_router(backup_groups_router)
+# Heartbeat first: it is token-authenticated (no admin session), unlike the
+# JWT-guarded PC backup admin routes that share the same prefix.
+app.include_router(pc_backup_heartbeat_router)
+app.include_router(pc_backups_router)
 app.include_router(zfs_backup_router)
 app.include_router(system_restore_router)
 app.include_router(metrics_router)
@@ -183,10 +192,48 @@ async def backup_page(request: Request):
     return templates.TemplateResponse(request, "backup.html")
 
 
+@app.get("/pc-backups", response_class=HTMLResponse)
+async def pc_backups_page(request: Request):
+    """PC backup management page."""
+    return templates.TemplateResponse(request, "pc_backups.html")
+
+
 @app.get("/restore", response_class=HTMLResponse)
 async def restore_page(request: Request):
     """Restore / system rebuild page."""
     return templates.TemplateResponse(request, "restore.html")
+
+
+def _pc_backup_guide_page(request: Request, slug: str, title: str):
+    """Render a standalone PC backup guide.
+
+    Deliberately does not extend base.html: the audience has no NAZMan
+    account, so the page must not carry the app shell or its login gate.
+    """
+    source = load_guide_md(slug)
+    if source is None:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=404, detail="Guide page not found")
+    return templates.TemplateResponse(request, "pc_backup_guide.html", {
+        "title": title,
+        "content": render_guide_md(source),
+    })
+
+
+@app.get("/pc-backup-guide", response_class=HTMLResponse)
+async def pc_backup_guide_page(request: Request):
+    """Standalone PC backup guide for PC users (Ubuntu/Linux)."""
+    return _pc_backup_guide_page(
+        request, "pc-backup-user", "Back Up Your PC (Ubuntu)"
+    )
+
+
+@app.get("/pc-backup-guide-windows", response_class=HTMLResponse)
+async def pc_backup_guide_windows_page(request: Request):
+    """Standalone PC backup guide for Windows 11 users (see above)."""
+    return _pc_backup_guide_page(
+        request, "pc-backup-user-windows", "Back Up Your PC (Windows 11)"
+    )
 
 
 @app.get("/settings", response_class=HTMLResponse)

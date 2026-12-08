@@ -108,7 +108,7 @@ class BackupSession(Base):
     backup_set_id = Column(Integer, ForeignKey("backup_sets.id", ondelete="CASCADE"), nullable=True, index=True)
     backup_disk_id = Column(Integer, ForeignKey("backup_disks.id", ondelete="SET NULL"), nullable=True, index=True)
     trigger = Column(String, nullable=False)  # full | incremental
-    status = Column(String, default="running")  # running | success | partial | failed | needs_disk
+    status = Column(String, default="running")  # running | waiting | success | partial | failed | needs_disk
     phase = Column(String, nullable=True)  # resolving | snapshotting | sending | rotating
     datasets_total = Column(Integer, default=0)
     datasets_done = Column(Integer, default=0)

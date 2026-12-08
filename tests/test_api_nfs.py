@@ -23,7 +23,7 @@ async def test_list_exports(client):
         mock.list_exports = AsyncMock(return_value=[{
             "dataset_name": "testpool/data",
             "export_path": "/testpool/data",
-            "sharenfs": "access=192.168.1.0/24,rw,no_subtree_check,all_squash,anonuid=65533,anongid=65533",
+            "sharenfs": "rw=192.168.1.0/24,no_subtree_check,all_squash,anonuid=65533,anongid=65533",
             "enabled": True,
             "paused": False,
         }])
@@ -31,7 +31,7 @@ async def test_list_exports(client):
         assert response.status_code == 200
         data = response.json()
         assert len(data) == 1
-        assert data[0]["sharenfs"].startswith("access=192.168.1.0/24")
+        assert data[0]["sharenfs"].startswith("rw=192.168.1.0/24")
         assert data[0]["enabled"] is True
 
 
@@ -54,7 +54,7 @@ async def test_create_export(client):
             return {
                 "dataset_name": dataset_name,
                 "export_path": f"/{dataset_name}",
-                "sharenfs": f"access={client_spec},rw,no_subtree_check,all_squash,anonuid=65533,anongid=65533",
+                "sharenfs": f"rw={client_spec},no_subtree_check,all_squash,anonuid=65533,anongid=65533",
                 "enabled": True,
                 "paused": False,
             }
@@ -66,7 +66,7 @@ async def test_create_export(client):
         })
         assert response.status_code == 200, response.text
         data = response.json()
-        assert data["sharenfs"].startswith("access=192.168.1.0/24")
+        assert data["sharenfs"].startswith("rw=192.168.1.0/24")
         assert data["enabled"] is True
 
 
@@ -77,7 +77,7 @@ async def test_update_export_enable_disable(client):
             return {
                 "dataset_name": dataset_name,
                 "export_path": f"/{dataset_name}",
-                "sharenfs": "access=192.168.1.0/24,rw,all_squash,anonuid=65533,anongid=65533",
+                "sharenfs": "rw=192.168.1.0/24,all_squash,anonuid=65533,anongid=65533",
                 "enabled": False,
                 "paused": True,
             }
@@ -119,18 +119,51 @@ async def test_list_active_exports_parses_real_exportfs_output():
 
 
 @pytest.mark.asyncio
+async def test_list_active_exports_parses_wrapped_long_paths():
+    # exportfs -v wraps paths longer than 14 chars: the client spec lands on an
+    # indented continuation line (nfs-utils dump()). Regression: long dataset
+    # paths used to be dropped, leaving the Active Exports list empty.
+    real_output = (
+        "/main/everything/photolib\n"
+        "\t\t192.168.32.0/20(rw,async,wdelay,hide,nocrossmnt,secure,root_squash,"
+        "all_squash,no_subtree_check,secure_locks,acl,no_pnfs,mountpoint,"
+        "anonuid=65533,anongid=65533,sec=sys,rw,secure,root_squash,all_squash)\n"
+        "/srv/nfs4 \t*(ro,sync,no_subtree_check)\n"
+    )
+
+    async def fake_run_command(cmd, timeout=None, **kwargs):
+        return real_output, "", 0
+
+    with patch("nazman.managers.nfs_manager.run_command", side_effect=fake_run_command):
+        result = await nfs_manager.get_active_exports()
+        paths = await nfs_manager._active_export_paths()
+
+    assert len(result) == 2
+    assert result[0]["path"] == "/main/everything/photolib"
+    assert result[0]["client"] == "192.168.32.0/20"
+    assert "all_squash" in result[0]["options"]
+    assert result[1]["path"] == "/srv/nfs4"
+    assert result[1]["client"] == "*"
+    assert paths == {"/main/everything/photolib", "/srv/nfs4"}
+
+
+@pytest.mark.asyncio
 async def test_build_sharenfs_value():
     manager = nfs_manager.__class__()
     value = manager._build_sharenfs_value(
         "192.168.1.0/24",
         {"rw": True, "sync": True, "no_subtree_check": True, "nohide": False}
     )
-    assert value.startswith("access=192.168.1.0/24,rw")
+    assert value.startswith("rw=192.168.1.0/24")
+    assert "sync" in value
+    assert "no_subtree_check" in value
     assert "all_squash" in value
     assert f"anonuid={manager.ANON_UID}" in value
     assert f"anongid={manager.ANON_GID}" in value
     assert "root_squash" not in value
-    assert "rw=" not in value
+    # No bare rw token, which ZFS would expand to a wildcard host.
+    assert ",rw" not in value
+    assert ",ro" not in value
 
 
 @pytest.mark.asyncio
@@ -149,7 +182,7 @@ async def test_pause_unshares_and_preserves_options():
         return True
 
     async def fake_read(*a, **k):
-        return "access=192.168.1.0/24,rw,all_squash,anonuid=65533,anongid=65533"
+        return "rw=192.168.1.0/24,all_squash,anonuid=65533,anongid=65533"
 
     async def fake_active(*a, **k):
         return set()
@@ -183,7 +216,7 @@ async def test_resume_reshare_with_stored_options():
         return True
 
     async def fake_read(*a, **k):
-        return "access=192.168.1.0/24,rw,all_squash,anonuid=65533,anongid=65533"
+        return "rw=192.168.1.0/24,all_squash,anonuid=65533,anongid=65533"
 
     async def fake_active(*a, **k):
         return {"/testpool/data"}
@@ -222,7 +255,7 @@ async def test_resume_off_share_raises():
 
 
 @pytest.mark.asyncio
-async def test_set_export_uses_access_and_ensures_anon():
+async def test_set_export_uses_rw_and_ensures_anon():
     manager = nfs_manager.__class__()
     calls = []
 
@@ -256,7 +289,7 @@ async def test_set_export_uses_access_and_ensures_anon():
             options={"sync": True},
         )
     set_call = next(c for c in calls if c[0] == "set")
-    assert set_call[1].startswith("sharenfs=access=192.168.1.0/24,rw")
+    assert set_call[1].startswith("sharenfs=rw=192.168.1.0/24")
     assert result["enabled"] is True
 
 
@@ -270,7 +303,7 @@ async def test_list_exports_excludes_off_and_flags_paused():
     async def fake_read(*a, **k):
         name = a[-1] if a else k.get("dataset_name")
         return {
-            "testpool/a": "access=192.168.1.0/24,rw,all_squash,anonuid=65533,anongid=65533",
+            "testpool/a": "rw=192.168.1.0/24,all_squash,anonuid=65533,anongid=65533",
             "testpool/b": "off",
         }[name]
 

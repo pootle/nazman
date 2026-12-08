@@ -22,6 +22,14 @@ class CommandTimeoutError(NAZManError):
         super().__init__(f"Command timed out after {timeout}s: {command}")
 
 
+class JobCancelledError(NAZManError):
+    """Raised when a long-running job is cancelled by the user."""
+
+    def __init__(self, command: str):
+        self.command = command
+        super().__init__(f"Job cancelled: {command}")
+
+
 class DatabaseError(NAZManError):
     """Raised when a database operation fails."""
     pass

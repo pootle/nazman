@@ -145,7 +145,9 @@ def client(db_engine, override_settings):
          patch("nazman.database.SessionLocal", TestSession), \
          patch("nazman.database.get_db_context", override_get_db_context), \
          patch("nazman.managers.scheduler.SchedulerManager.start", new_callable=AsyncMock), \
-         patch("nazman.managers.scheduler.SchedulerManager.stop", new_callable=AsyncMock):
+         patch("nazman.managers.scheduler.SchedulerManager.stop", new_callable=AsyncMock), \
+         patch("nazman.managers.disk_watch_manager.DiskWatchManager.start", new_callable=AsyncMock), \
+         patch("nazman.managers.disk_watch_manager.DiskWatchManager.stop", new_callable=AsyncMock):
         with TestClient(app, raise_server_exceptions=False) as c:
             yield c
 

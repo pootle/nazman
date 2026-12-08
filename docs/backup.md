@@ -1,4 +1,4 @@
-# Set Up Backups
+# Set Up NAS Backups
 
 NAZMan protects you at two levels, both stored on your **external backup
 disks**:
@@ -6,8 +6,9 @@ disks**:
 1. **Configuration backup** — a bundle of the app's database and host config.
 2. **Data backup** — full and incremental streams of your datasets.
 
-Backups live on the **Backup** page; recovery lives on the separate
-[Restore](restore) page.
+Backups live on the **NAS Backup** page; recovery lives on the separate
+[NAS Restore](restore) page. Backups of files *from a PC* are a separate
+feature — see [Set Up PC Backups](pc-backup).
 
 ## How data backup is organised
 
@@ -15,12 +16,19 @@ Three nested objects decide where your data goes:
 
 - A **group** is a fixed list of datasets plus two crons. A group always backs
   up *all* of its datasets together.
-- A **set** is a ring of backup disks. Sets belong to a group and are used in
-  turn: when one fills up, the group moves on to the next, and wraps around at
-  the end. Three sets per group gives a rolling three-month rotation.
+- A **set** is a chain of backup disks. Sets belong to a group and are used
+  one per backup, in position order, wrapping around at the end: with three
+  sets the first backup goes to set 1, the second to set 2, the third to set
+  3, the fourth to set 1 again. The set written last holds the most recent
+  backup; each earlier set is one backup further behind. A set's **Backups**
+  button lists everything written to it — each run's date, type and size, plus
+  the configuration bundles captured on its disks — without digging through the
+  sessions panel.
 - A **disk** inside a set is a declared external drive. The set fills disks in
   order, so any one of them can be lost without breaking the group — the
-  remaining disks still hold a complete chain.
+  remaining disks still hold a complete chain. The set's **active** disk (the
+  one with the badge) is the one the next backup writes to; when it fills up,
+  the set moves on to the following disk.
 
 The first run on a set captures a **full** stream of every dataset in the
 group, plus the current configuration. Later runs send only what changed since
@@ -52,7 +60,7 @@ are pruned to a retention count (`backup_config_retention`, default 5) per
 volume.
 
 > **Info:** Restoring a configuration bundle overwrites the running
-> configuration. It is done from the [Restore](restore) page.
+> configuration. It is done from the [NAS Restore](restore) page.
 
 ## 2. Declare a backup disk
 
@@ -169,6 +177,28 @@ The page refreshes every 5 seconds while a session is running, so you can
 watch it complete. To see a session's per-dataset streams, use the **Manifest**
 action on the disk it wrote to.
 
+### When a backup needs you
+
+A session writes to exactly **one** set — it never continues into another one.
+If that set cannot be written (no disk will mount, or no disk in it has room),
+the session pauses and asks a question on the Backup page instead of failing
+or silently picking a different set:
+
+- **Retry now** — after connecting the disk, declaring a new one, or attaching
+  a disk to the set. NAZMan re-checks the set and carries on where it stopped.
+- **Skip to next set** — offered only before anything has been written. The
+  session moves to the next set in the ring; the skipped set stays one backup
+  behind and gets its turn when the ring comes round.
+- **Abort** — ends the session. Nothing rotates: the next run asks about the
+  same set again, and the group shows **needs a disk** until it is resolved.
+  If some datasets had already been written, the session ends `partial` and
+  the set keeps them.
+
+Because a session never spans sets, each set always restores completely to
+its own most recent backup. With **Copies** set above 1 one session targets
+several sets by design; one that cannot be written is skipped with a note in
+the session rather than blocking the others.
+
 ### Monitoring a running backup
 
 The dataset count and the **Written** figure are exact: they update every five
@@ -189,16 +219,20 @@ A full backup is roughly the **used** size of the datasets in the group
 (compressed by the stream); an incremental is only the changes since the last
 run on that set. A set's **Free** figure sums the disks still available in it.
 
-When a disk fills up mid-run, NAZMan keeps the snapshot and the session it has
-already written, moves to the next disk in the same set, and continues there.
-The session reports `partial` so you know it spanned two disks.
+Each successful backup advances the ring by one set, so a set fills up only
+after as many full cycles as it takes. When a disk fills up mid-run, NAZMan
+keeps the snapshot and the datasets it has already written, moves to the next
+disk in the same set, and continues there. The session reports `partial` so
+you know it spanned two disks.
 
-When every disk in a set is full, the group's next run moves to the next set
-in the ring. If the group is marked **needs a disk**, all of its sets are full
-or an offline disk is blocking it — plug in a disk, or add a set with room.
+When every disk in a set is full, or none of them will mount, the session
+**waits for you** instead of moving on: retry after adding media, skip to the
+next set (only before anything has been written), or abort — see
+[When a backup needs you](#when-a-backup-needs-you). The group shows **needs a
+disk** until a run succeeds.
 
-You can force the move early with **Disk full — next** on a set, which is the
-same as clicking **Use** on the following disk.
+You can force the move to the next disk early with **Disk full — next** on a
+set, which is the same as clicking **Use** on the following disk.
 
 ### Copies (redundancy)
 
@@ -221,4 +255,4 @@ described above.
 The **Restore** page's backup-sets menu marks the disk(s) holding the newest
 backup of each group with a **latest** badge.
 
-Next: [Restore & Rebuild](restore)
+Next: [NAS Restore & Rebuild](restore)

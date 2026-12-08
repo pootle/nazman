@@ -242,22 +242,18 @@ RestartSec=5
 StandardOutput=journal
 StandardError=journal
 
-# Systemd hardening. ProtectSystem=full (not strict): pool management mounts
-# datasets at arbitrary paths under / (e.g. /fast), and strict makes / read-only
-# so zpool create cannot create those mount points. /usr /boot /etc stay
-# read-only; config dirs are re-opened below.
+# Systemd hardening. NAZMan runs as root and manages ZFS, so it mounts
+# filesystems at arbitrary paths under / (e.g. /fast, /main/...). Any
+# filesystem-namespacing setting (ProtectSystem=, ProtectHome=, PrivateTmp=,
+# ProtectKernelTunables=, ProtectKernelModules=, ProtectControlGroups=,
+# ReadWritePaths=, ReadOnlyPaths=) puts the service in a private mount
+# namespace with "slave" propagation: mounts it creates stay inside NAZMan, are
+# invisible to smbd/nfsd, and disappear on the next restart. Keep the hardening
+# that does not namespace the filesystem (prctl + seccomp).
 NoNewPrivileges=yes
-ProtectSystem=full
-ProtectHome=yes
-PrivateTmp=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-ReadWritePaths=/var/lib/nazman /var/log/nazman /etc/nazman /mnt/backup
-ReadOnlyPaths=/etc/zfs /etc/exports /etc/samba/smb.conf
 
 [Install]
 WantedBy=multi-user.target
@@ -265,7 +261,9 @@ EOF
 
 systemctl daemon-reload
 systemctl enable "nazman.service"
-systemctl start "nazman.service"
+# restart (not start) so re-running build.sh applies unit changes to a
+# service that is already running.
+systemctl restart "nazman.service"
 
 echo "Opening firewall port 8080..."
 ufw allow 8080/tcp >/dev/null 2>&1 || true

@@ -27,7 +27,7 @@ def test_guide_prev_next_links_present(client):
     resp = client.get("/guide/backup")
     assert resp.status_code == 200
     assert '/guide/snapshots"' in resp.text
-    assert 'Set Up Backups' in resp.text
+    assert 'Set Up NAS Backups' in resp.text
 
 
 def test_guide_unknown_page_404(client):

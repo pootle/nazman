@@ -68,6 +68,10 @@ async def get_monitoring_summary(
                 for base, series in series_names.items()
             },
             "pools": pools,
+            "temperatures": {
+                base: metrics_manager.get_series(f"temp_{base}")
+                for base in metrics_manager.latest_temperatures()
+            },
             "interfaces": list_network_interfaces(),
             "selected_interface": get_selected_network_interface(),
             "logging": _logging_state_dict(db, store, zfs_manager),

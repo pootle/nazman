@@ -34,5 +34,8 @@ class Disk(Base):
     status = Column(String, default="active")  # active, dead, removed
     temperature = Column(Integer, nullable=True)
     power_on_hours = Column(Integer, nullable=True)
+    last_test_at = Column(DateTime, nullable=True)
+    last_test_result = Column(String, nullable=True)
+    lifecycle_used = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=_utcnow)
     updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)

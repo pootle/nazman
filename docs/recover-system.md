@@ -48,8 +48,8 @@ the backup manifest in step 3.
 
 ## Step 3 — Rebuild from a backup disk
 
-Open the **Restore** page and use the **Rebuild This System** wizard — see
-[Restore & Rebuild](restore) for the full walkthrough:
+Open the **NAS Restore** page and use the **Rebuild This System** wizard — see
+[NAS Restore & Rebuild](restore) for the full walkthrough:
 
 1. **Scan disks** to find the backup info set on your backup volume.
 2. **Review** the recorded pools, vdevs, datasets and configuration.
@@ -71,7 +71,7 @@ shares themselves are re-exported when you recreate/save each one.
 
 ## Step 5 — Confirm and resume
 
-- Set the **Full/Incr cron** schedules again on the **Backup** page if you did
+- Set the **Full/Incr cron** schedules again on the **NAS Backup** page if you did
   not rebuild them.
 - Run a dataset backup so a fresh restore point exists (the configuration is
   captured on the volume automatically).

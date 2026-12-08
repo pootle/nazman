@@ -6,6 +6,7 @@ from nazman.managers.disk_manager import DiskManager
 from nazman.utils.devices import partition_by_id
 from nazman.utils.devices import resolve_slot_to_device
 from nazman.utils.devices import clear_device_map, refresh_device_map
+from nazman.utils.devices import usb_by_id_base, resolve_usb_by_id
 
 
 @pytest.mark.parametrize("disk_by_id,num,expected", [
@@ -15,6 +16,37 @@ from nazman.utils.devices import clear_device_map, refresh_device_map
 ])
 def test_partition_by_id(disk_by_id, num, expected):
     assert partition_by_id(disk_by_id, num) == expected
+
+
+@pytest.mark.parametrize("by_id,expected", [
+    ("/dev/disk/by-id/usb-WDC_WD10_0EFAX-68LHPN0_670200215F54-0:0",
+     "usb-WDC_WD10_0EFAX-68LHPN0_670200215F54"),
+    ("/dev/disk/by-id/usb-ST4000VN_006-3CW104_670200215F54-0:1",
+     "usb-ST4000VN_006-3CW104_670200215F54"),
+    ("/dev/disk/by-id/ata-ST3000_Z300T7LM", None),
+    ("", None),
+    (None, None),
+])
+def test_usb_by_id_base(by_id, expected):
+    assert usb_by_id_base(by_id) == expected
+
+
+def test_resolve_usb_by_id_follows_port_moves(tmp_path):
+    by_id_dir = tmp_path / "by-id"
+    by_id_dir.mkdir()
+    (by_id_dir / "usb-X-1:0").write_text("")
+    (by_id_dir / "usb-X-1:0-part1").write_text("")
+    (by_id_dir / "usb-Y-0:2").write_text("")
+    # The disk was recorded on port 0:0 but is now present on port 1:0.
+    assert resolve_usb_by_id(f"{by_id_dir}/usb-X-0:0") == f"{by_id_dir}/usb-X-1:0"
+    # The exact current id resolves to itself.
+    assert resolve_usb_by_id(f"{by_id_dir}/usb-X-1:0") == f"{by_id_dir}/usb-X-1:0"
+    # A disk that is genuinely gone is not resolved.
+    assert resolve_usb_by_id(f"{by_id_dir}/usb-Z-0:0") is None
+    # Non-USB ids are out of scope.
+    assert resolve_usb_by_id(f"{by_id_dir}/ata-A-1") is None
+    # A missing by-id directory yields None, not an error.
+    assert resolve_usb_by_id(f"{tmp_path}/nope/usb-X-0:0") is None
 
 
 def test_resolve_slot_to_device_nvme():
@@ -324,7 +356,7 @@ async def test_recreate_partition_layout_preserves_slot_uuids(db_session):
     async def fake_write_slot_uuid(device_path, partition_number, slot_uuid):
         written.append((device_path, partition_number, slot_uuid))
 
-    with patch.object(dm, "_assert_writable", new_callable=AsyncMock, return_value=disk), \
+    with patch.object(dm, "assert_writable", new_callable=AsyncMock, return_value=disk), \
          patch.object(dm, "live_device_path", return_value="/dev/sdb"), \
          patch("nazman.managers.disk_manager.run_command", new_callable=AsyncMock,
                return_value=("", "", 0)), \

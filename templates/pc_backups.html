@@ -1,0 +1,408 @@
+{% extends "base.html" %}
+
+{% block title %}PC Backups - NAZMan{% endblock %}
+{% block page_title %}PC Backups{% endblock %}
+
+{% block content %}
+<div class="pc-backups-page">
+    <!-- User guide URL -->
+    <div class="card">
+        <div class="card-body">
+            <p style="margin:0">
+                <i class="fas fa-book"></i>
+                The PC user guides live at
+                <a href="/pc-backup-guide" id="pc-guide-url" target="_blank"><code>/pc-backup-guide</code></a>
+                (Ubuntu/Linux) and
+                <a href="/pc-backup-guide-windows" target="_blank"><code>/pc-backup-guide-windows</code></a>
+                (Windows 11) — share the matching URL, with the downloaded script,
+                with the person backing up a PC. They do not need a NAZMan account.
+            </p>
+        </div>
+    </div>
+
+    <!-- Entries -->
+    <div class="card">
+        <div class="card-header">
+            <h2><i class="fas fa-laptop"></i> PC Backup Entries</h2>
+            <div>
+                <button class="btn btn-secondary" onclick="loadPcBackups()">
+                    <i class="fas fa-sync-alt"></i> Refresh
+                </button>
+                <button class="btn btn-primary" onclick="showCreateModal()">
+                    <i class="fas fa-plus"></i> Add PC Backup
+                </button>
+            </div>
+        </div>
+        <div class="card-body">
+            <div id="pc-backup-entries">
+                <p class="loading">Loading PC backups...</p>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Create entry modal -->
+<div id="pc-create-modal" class="modal" style="display: none;">
+    <div class="modal-content">
+        <div class="modal-header">
+            <h3>Add PC Backup</h3>
+            <button class="close" onclick="hideCreateModal()">&times;</button>
+        </div>
+        <form id="pc-create-form">
+            <div class="form-group">
+                <label for="pc-platform">Platform:</label>
+                <select id="pc-platform">
+                    <option value="linux">Linux — NFS export + rsync script (.sh)</option>
+                    <option value="windows">Windows 11 — SMB share + robocopy script (.ps1)</option>
+                </select>
+                <p class="text-muted" id="pc-platform-hint"></p>
+            </div>
+            <div class="form-group">
+                <label for="pc-username">User:</label>
+                <input type="text" id="pc-username" required placeholder="e.g. alice"
+                       pattern="[a-zA-Z0-9._-]+" title="Letters, numbers, hyphens, underscores, periods">
+            </div>
+            <div class="form-group">
+                <label for="pc-label">PC label:</label>
+                <input type="text" id="pc-label" required placeholder="e.g. laptop"
+                       pattern="[a-zA-Z0-9._-]+" title="Letters, numbers, hyphens, underscores, periods">
+            </div>
+            <div class="form-group">
+                <label for="pc-name">Name:</label>
+                <input type="text" id="pc-name" placeholder="e.g. alice-laptop" maxlength="100">
+                <p class="text-muted">Display label; left blank it defaults to user-pc.</p>
+            </div>
+            <div class="form-group">
+                <label for="pc-parent">Parent dataset:</label>
+                <select id="pc-parent" required></select>
+                <p class="text-muted">
+                    The new dataset is created as <code>&lt;parent&gt;/&lt;user&gt;/&lt;pc&gt;</code>,
+                    e.g. <code>tank/userbackups/alice/laptop</code>.
+                </p>
+            </div>
+            <div class="form-group">
+                <label class="checkbox-label">
+                    <input type="checkbox" id="pc-snapshot-on-finish" checked>
+                    Snapshot on finish (takes a snapshot after each successful backup)
+                </label>
+            </div>
+            <div class="form-group">
+                <label for="pc-retention">Snapshots to keep:</label>
+                <input type="number" id="pc-retention" value="72" min="1" max="1000">
+            </div>
+            <div class="modal-actions">
+                <button type="button" class="btn btn-secondary" onclick="hideCreateModal()">Cancel</button>
+                <button type="submit" class="btn btn-primary">Create</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- Edit entry modal -->
+<div id="pc-edit-modal" class="modal" style="display: none;">
+    <div class="modal-content">
+        <div class="modal-header">
+            <h3>Edit PC Backup</h3>
+            <button class="close" onclick="hideEditModal()">&times;</button>
+        </div>
+        <form id="pc-edit-form">
+            <div class="form-group">
+                <label for="pc-edit-name">Name:</label>
+                <input type="text" id="pc-edit-name" required maxlength="100">
+            </div>
+            <div class="form-group">
+                <label class="checkbox-label">
+                    <input type="checkbox" id="pc-edit-snapshot">
+                    Snapshot on finish
+                </label>
+            </div>
+            <div class="form-group">
+                <label for="pc-edit-retention">Snapshots to keep:</label>
+                <input type="number" id="pc-edit-retention" min="1" max="1000">
+            </div>
+            <div class="modal-actions">
+                <button type="button" class="btn btn-secondary" onclick="hideEditModal()">Cancel</button>
+                <button type="submit" class="btn btn-primary">Save</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- Delete entry modal -->
+<div id="pc-delete-modal" class="modal" style="display: none;">
+    <div class="modal-content">
+        <div class="modal-header">
+            <h3>Delete PC Backup</h3>
+            <button class="close" onclick="hideDeleteModal()">&times;</button>
+        </div>
+        <form id="pc-delete-form">
+            <p id="pc-delete-text"></p>
+            <div class="form-group">
+                <label class="checkbox-label">
+                    <input type="checkbox" id="pc-delete-destroy">
+                    <strong>DESTRUCTIVE:</strong> also destroy the dataset and all of its
+                    backups and snapshots
+                </label>
+            </div>
+            <div class="modal-actions">
+                <button type="button" class="btn btn-secondary" onclick="hideDeleteModal()">Cancel</button>
+                <button type="submit" class="btn btn-danger">Delete</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+let pcEntries = [];
+let pcDeleteId = null;
+
+const PC_PLATFORM_HINTS = {
+    linux: 'Provisions an NFS export for this user/PC. The server needs the NFS server installed.',
+    windows: 'Provisions an SMB share and a dedicated Samba account. The server needs Samba installed (see the Share Data page).',
+};
+
+document.addEventListener('DOMContentLoaded', function() {
+    loadPcBackups();
+    document.getElementById('pc-create-form').addEventListener('submit', handleCreate);
+    document.getElementById('pc-edit-form').addEventListener('submit', handleEdit);
+    document.getElementById('pc-delete-form').addEventListener('submit', handleDelete);
+    document.getElementById('pc-platform').addEventListener('change', updatePlatformHint);
+});
+
+function updatePlatformHint() {
+    const platform = document.getElementById('pc-platform').value;
+    document.getElementById('pc-platform-hint').textContent =
+        PC_PLATFORM_HINTS[platform] || '';
+}
+
+async function loadPcBackups() {
+    try {
+        pcEntries = await api.getPcBackups();
+        renderPcEntries();
+    } catch (error) {
+        console.error('Failed to load PC backups:', error);
+        showError('pc-backup-entries', 'Failed to load PC backups');
+    }
+}
+
+function entryStatusBadge(entry) {
+    if (!entry.last_seen_at) {
+        return '<span class="status status-warning">Never backed up</span>';
+    }
+    if (entry.last_status === 'error') {
+        const title = entry.last_error ? ` title="${escapeHtml(entry.last_error)}"` : '';
+        return `<span class="status status-offline" title="${escapeHtml(entry.last_error || 'last run failed')}">Last run failed</span>`;
+    }
+    return `<span class="status status-online">${formatDate(entry.last_seen_at)}</span>`;
+}
+
+function renderPcEntries() {
+    const container = document.getElementById('pc-backup-entries');
+
+    if (pcEntries.length === 0) {
+        container.innerHTML = createEmptyState('No PC backup entries yet. Click "Add PC Backup" to provision one.');
+        return;
+    }
+
+    container.innerHTML = `
+        <table class="data-table">
+            <thead>
+                <tr>
+                    <th>Name</th>
+                    <th>User / PC</th>
+                    <th>Platform</th>
+                    <th>Dataset</th>
+                    <th>Last backup</th>
+                    <th>Size</th>
+                    <th>Snapshots</th>
+                    <th>NAS backup</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${pcEntries.map(e => `
+                    <tr>
+                        <td>${escapeHtml(e.name)}</td>
+                        <td>${escapeHtml(e.username)} / ${escapeHtml(e.pc_label)}</td>
+                        <td>${e.platform === 'windows'
+                            ? `<span title="SMB share ${escapeHtml(e.smb_share || '')}">Windows 11</span>`
+                            : 'Linux'}</td>
+                        <td><code>${escapeHtml(e.dataset)}</code></td>
+                        <td>${entryStatusBadge(e)}</td>
+                        <td>${e.last_bytes != null ? formatBytes(e.last_bytes) : '—'}</td>
+                        <td>${e.snapshot_on_finish
+                            ? `on &middot; keep ${e.retention}`
+                            : '<span class="text-muted">off</span>'}</td>
+                        <td>${e.nas_backup_groups && e.nas_backup_groups.length
+                            ? escapeHtml(e.nas_backup_groups.join(', '))
+                            : '<a href="/backup" title="Add the parent dataset to a backup group so these backups are protected off-disk">⚠ not covered</a>'}</td>
+                        <td>
+                            <button class="btn btn-sm btn-secondary action-btn" onclick="downloadPcScript(${e.id})" title="Download the backup script for this PC">
+                                <i class="fas fa-download"></i>
+                            </button>
+                            <button class="btn btn-sm btn-secondary action-btn" onclick="showEditModal(${e.id})" title="Edit entry">
+                                <i class="fas fa-edit"></i>
+                            </button>
+                            <button class="btn btn-sm btn-danger action-btn" onclick="showDeleteModal(${e.id})" title="Delete entry">
+                                <i class="fas fa-trash"></i>
+                            </button>
+                        </td>
+                    </tr>
+                `).join('')}
+            </tbody>
+        </table>
+    `;
+}
+
+async function downloadPcScript(id) {
+    const entry = pcEntries.find(x => x.id === id);
+    const isWindows = !!entry && entry.platform === 'windows';
+    const slug = entry ? `${entry.username}-${entry.pc_label}` : String(id);
+    const guide = isWindows ? '/pc-backup-guide-windows' : '/pc-backup-guide';
+    try {
+        const response = await fetch(`/api/pc-backups/${id}/script`, {
+            headers: { Authorization: `Bearer ${localStorage.getItem('nazman_token') || ''}` }
+        });
+        if (!response.ok) {
+            const err = await response.json().catch(() => ({ detail: 'Request failed' }));
+            throw new Error(err.detail || 'Request failed');
+        }
+        const text = await response.text();
+        const blob = new Blob([text], { type: isWindows ? 'text/plain' : 'text/x-shellscript' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = isWindows ? 'nazman-backup.ps1' : `nazman-backup-${slug}.sh`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(a.href);
+        showAlert(`Script downloaded. Send it to the PC user along with the ${guide} URL.`, 'success');
+    } catch (error) {
+        showAlert('Failed to download script: ' + error.message, 'error');
+    }
+}
+
+async function loadDatasetOptions() {
+    const select = document.getElementById('pc-parent');
+    try {
+        const datasets = await api.getDatasets();
+        if (datasets.length === 0) {
+            select.innerHTML = '<option value="" selected>No datasets found — create one on the Datasets page first</option>';
+            return;
+        }
+        select.innerHTML = datasets.map(d =>
+            `<option value="${escapeHtml(d.name)}">${escapeHtml(d.name)}</option>`).join('');
+        // Keep the old default when it exists, so the common case stays one click.
+        const preferred = datasets.find(d => d.name === 'tank/userbackups');
+        select.value = preferred ? preferred.name : datasets[0].name;
+    } catch (error) {
+        console.error('Failed to load datasets:', error);
+        select.innerHTML = '<option value="" selected>Failed to load datasets</option>';
+    }
+}
+
+function showCreateModal() {
+    document.getElementById('pc-create-form').reset();
+    document.getElementById('pc-platform').value = 'linux';
+    document.getElementById('pc-retention').value = 72;
+    document.getElementById('pc-snapshot-on-finish').checked = true;
+    updatePlatformHint();
+    loadDatasetOptions();
+    document.getElementById('pc-create-modal').style.display = 'flex';
+}
+
+function hideCreateModal() {
+    document.getElementById('pc-create-modal').style.display = 'none';
+}
+
+async function handleCreate(e) {
+    e.preventDefault();
+    const username = document.getElementById('pc-username').value.trim();
+    const pcLabel = document.getElementById('pc-label').value.trim();
+    const name = document.getElementById('pc-name').value.trim() || `${username}-${pcLabel}`;
+    const parent = document.getElementById('pc-parent').value.trim();
+    try {
+        await api.createPcBackup({
+            name,
+            username,
+            pc_label: pcLabel,
+            parent_dataset: parent,
+            platform: document.getElementById('pc-platform').value,
+            snapshot_on_finish: document.getElementById('pc-snapshot-on-finish').checked,
+            retention: parseInt(document.getElementById('pc-retention').value, 10),
+        });
+        hideCreateModal();
+        showAlert('PC backup entry created. Download its script for the PC user.', 'success');
+        await loadPcBackups();
+    } catch (error) {
+        showAlert('Failed to create PC backup: ' + error.message, 'error');
+    }
+}
+
+function showEditModal(id) {
+    const entry = pcEntries.find(x => x.id === id);
+    if (!entry) return;
+    document.getElementById('pc-edit-name').value = entry.name;
+    document.getElementById('pc-edit-snapshot').checked = entry.snapshot_on_finish;
+    document.getElementById('pc-edit-retention').value = entry.retention;
+    document.getElementById('pc-edit-form').setAttribute('data-entry-id', id);
+    document.getElementById('pc-edit-modal').style.display = 'flex';
+}
+
+function hideEditModal() {
+    document.getElementById('pc-edit-modal').style.display = 'none';
+}
+
+async function handleEdit(e) {
+    e.preventDefault();
+    const id = document.getElementById('pc-edit-form').getAttribute('data-entry-id');
+    try {
+        await api.updatePcBackup(id, {
+            name: document.getElementById('pc-edit-name').value.trim(),
+            snapshot_on_finish: document.getElementById('pc-edit-snapshot').checked,
+            retention: parseInt(document.getElementById('pc-edit-retention').value, 10),
+        });
+        hideEditModal();
+        showAlert('PC backup updated', 'success');
+        await loadPcBackups();
+    } catch (error) {
+        showAlert('Failed to update PC backup: ' + error.message, 'error');
+    }
+}
+
+function showDeleteModal(id) {
+    const entry = pcEntries.find(x => x.id === id);
+    if (!entry) return;
+    pcDeleteId = id;
+    const shareNote = entry.platform === 'windows'
+        ? 'The SMB share and its Samba account are removed.'
+        : 'The NFS export is removed.';
+    document.getElementById('pc-delete-text').textContent =
+        `Delete "${entry.name}" (${entry.dataset})? ${shareNote} ` +
+        `The dataset and its backups are kept unless you choose the destructive option.`;
+    document.getElementById('pc-delete-destroy').checked = false;
+    document.getElementById('pc-delete-modal').style.display = 'flex';
+}
+
+function hideDeleteModal() {
+    document.getElementById('pc-delete-modal').style.display = 'none';
+    pcDeleteId = null;
+}
+
+async function handleDelete(e) {
+    e.preventDefault();
+    if (pcDeleteId == null) return;
+    const destroy = document.getElementById('pc-delete-destroy').checked;
+    try {
+        await api.deletePcBackup(pcDeleteId, destroy);
+        hideDeleteModal();
+        showAlert('PC backup deleted', 'success');
+        await loadPcBackups();
+    } catch (error) {
+        showAlert('Failed to delete PC backup: ' + error.message, 'error');
+    }
+}
+</script>
+{% endblock %}

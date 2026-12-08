@@ -11,6 +11,7 @@ from ..utils.devices import (
     resolve_by_id, get_device_path, get_device_name,
     read_slot_uuids, write_slot_uuid,
     os_disk_names, refresh_device_map, MMC_SUBDEVICE_RE,
+    sysfs_device_size,
 )
 from ..utils.sizes import parse_size_to_bytes
 from ..utils.exceptions import DiskError, DiskNotFoundError
@@ -78,13 +79,15 @@ class DiskManager:
                 if MMC_SUBDEVICE_RE.match(device_name):
                     continue
 
+                exact_size = sysfs_device_size(device_name)
                 disk_info = {
                     "device_name": device_name,
                     "device_path": f"/dev/{device_name}",
                     "by_id": resolve_by_id(device_name),
                     "model": device.get("model", "").strip() if device.get("model") else None,
                     "serial": device.get("serial", "").strip() if device.get("serial") else None,
-                    "size_bytes": parse_size_to_bytes(device.get("size", "0")),
+                    "size_bytes": exact_size if exact_size is not None
+                        else parse_size_to_bytes(device.get("size", "0")),
                     "disk_type": self._determine_disk_type(device),
                     "rotation_speed": device.get("rota"),
                     "is_os_disk": device_name in os_names,
@@ -362,40 +365,6 @@ class DiskManager:
 
         db.commit()
 
-    async def secure_wipe_disk(self, db: Session, disk_id: int) -> Dict[str, Any]:
-        """Securely wipe a disk using the appropriate method for its media type."""
-        disk = await self._assert_writable(db, disk_id)
-        device_path = resolve_by_id(disk.by_id) if disk.by_id else None
-        if not device_path:
-            raise DiskError(f"Disk {get_device_name(disk) or disk.serial or disk.id} is not currently present")
-        method = None
-
-        if disk.disk_type == "nvme":
-            method = "nvme_format"
-            await run_command(
-                ["nvme", "format", "-s1", device_path],
-                timeout=120
-            )
-        elif disk.disk_type == "ssd":
-            method = "blkdiscard"
-            await run_command(
-                ["blkdiscard", device_path],
-                timeout=120
-            )
-        else:
-            method = "dd_urandom"
-            await run_command(
-                ["dd", "if=/dev/urandom", f"of={device_path}", "bs=1M", "status=progress"],
-                timeout=3600,
-                check=False
-            )
-
-        return {
-            "disk": get_device_name(disk) or disk.serial or disk.model,
-            "method": method,
-            "success": True
-        }
-
     def _determine_disk_type(self, device: Dict[str, Any]) -> str:
         """Determine disk type from device information."""
         name = (device.get("name") or "").lower()
@@ -423,7 +392,7 @@ class DiskManager:
             raise DiskNotFoundError(f"Disk with id {disk_id} not found")
         return disk
 
-    async def _assert_writable(self, db: Session, disk_id: int) -> Disk:
+    async def assert_writable(self, db: Session, disk_id: int) -> Disk:
         """Validate a disk can be wiped/re-partitioned: exists, not the OS disk, not a pool member.
 
         Returns the ``Disk`` row.  Pool membership is resolved from a single
@@ -473,7 +442,7 @@ class DiskManager:
 
     async def wipe_disk(self, db: Session, disk_id: int) -> Dict[str, Any]:
         """Wipe all partition tables from a disk."""
-        disk = await self._assert_writable(db, disk_id)
+        disk = await self.assert_writable(db, disk_id)
         device_path = self.live_device_path(disk, action="wipe")
         await self._reset_partition_table(device_path)
         return {"message": f"Wiped partition table from {get_device_name(disk) or disk.model or disk.serial}"}
@@ -482,7 +451,7 @@ class DiskManager:
         self, db: Session, disk_id: int, partitions_spec: List[Dict[str, Any]]
     ) -> Dict[str, Any]:
         """Partition a disk. Generates slot UUIDs and writes them to GPT names."""
-        disk = await self._assert_writable(db, disk_id)
+        disk = await self.assert_writable(db, disk_id)
         device_path = self.live_device_path(disk, action="partition")
 
         await self._reset_partition_table(device_path)
@@ -500,7 +469,7 @@ class DiskManager:
         spec is ``{"size_mb": int|None, "slot_uuid": str}``; a missing slot UUID
         is generated.
         """
-        disk = await self._assert_writable(db, disk_id)
+        disk = await self.assert_writable(db, disk_id)
         device_path = self.live_device_path(disk, action="recreate partition layout")
         await self._reset_partition_table(device_path)
         await self._apply_partition_specs(device_path, partitions_spec, preserve_uuids=True)
@@ -545,7 +514,7 @@ class DiskManager:
         results = []
         for disk_id in disk_ids:
             try:
-                disk = await self._assert_writable(db, disk_id)
+                disk = await self.assert_writable(db, disk_id)
                 device_path = self.live_device_path(disk, action="wipe")
                 await self._reset_partition_table(device_path)
                 results.append({"disk_id": disk.id, "device_name": get_device_name(disk) or disk.model or disk.serial, "success": True})

@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
-{% block title %}Restore - NAZMan{% endblock %}
-{% block page_title %}Restore{% endblock %}
+{% block title %}NAS Restore - NAZMan{% endblock %}
+{% block page_title %}NAS Restore{% endblock %}
 
 {% block content %}
 <div class="restore-page">
@@ -769,7 +769,7 @@ function renderRestoreResults(job) {
     const c = document.getElementById('restore-results');
     if (job.status === 'failed') {
         c.innerHTML = createErrorState('Restore failed: ' + (job.error || 'unknown error'));
-        showAlert('Restore failed', 'error');
+        showAlert('Restore failed', 'error', 3000, { mirror: false });
         return;
     }
     const rows = job.results || [];
@@ -781,7 +781,7 @@ function renderRestoreResults(job) {
                 <td>${r.status === 'success' ? '<span class="status-online">success</span>' : '<span class="status-faulted" title="' + escapeHtml(r.error || '') + '">failed</span>'}</td></tr>`).join('')}
             </tbody>
         </table>`;
-    showAlert('Restore finished', 'success');
+    showAlert('Restore finished', 'success', 3000, { mirror: false });
 }
 
 async function syncRestoreProgress() {

@@ -180,6 +180,45 @@ def test_run_migrations_drops_obsolete_backup_commits(tmp_path):
     assert not inspect(engine).has_table("backup_commits")
 
 
+def test_run_migrations_adds_disk_test_columns(tmp_path):
+    """Legacy disks tables gain the take-on/dispose knowledge columns.
+
+    The identity rebuild recreates the table without them, so the ADD COLUMN
+    step must run afterwards; a second run is a no-op.
+    """
+    from nazman.migrations import run_migrations
+
+    engine = _engine(tmp_path)
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE disks ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "device_name VARCHAR, device_path VARCHAR, by_id VARCHAR,"
+            "model VARCHAR, serial VARCHAR, size_bytes INTEGER NOT NULL,"
+            "disk_type VARCHAR NOT NULL, rotation_speed INTEGER,"
+            "health_status VARCHAR DEFAULT 'unknown', is_os_disk BOOLEAN DEFAULT 0,"
+            "status VARCHAR DEFAULT 'active', temperature INTEGER,"
+            "power_on_hours INTEGER, created_at DATETIME, updated_at DATETIME)"
+        ))
+        conn.execute(text(
+            "INSERT INTO disks (device_name, device_path, by_id, model, serial,"
+            " size_bytes, disk_type) VALUES "
+            "('sda', '/dev/sda', '/dev/disk/by-id/ata-X', 'M', 'SN', 1000, 'hdd')"
+        ))
+    with engine.connect() as conn:
+        run_migrations(engine, conn)
+        cols = {c["name"] for c in inspect(engine).get_columns("disks")}
+        row = conn.execute(text("SELECT by_id FROM disks")).fetchone()
+    assert {"last_test_at", "last_test_result", "lifecycle_used"} <= cols
+    assert row is not None and row.by_id == "/dev/disk/by-id/ata-X"
+
+    with engine.connect() as conn:
+        run_migrations(engine, conn)  # idempotent
+    with engine.connect() as conn:
+        cols = {c["name"] for c in inspect(engine).get_columns("disks")}
+    assert "last_test_result" in cols
+
+
 def test_migrate_backup_tables_idempotent_and_missing_tables_ok(tmp_path):
     engine = _engine(tmp_path)
     with engine.connect() as conn:
@@ -188,6 +227,44 @@ def test_migrate_backup_tables_idempotent_and_missing_tables_ok(tmp_path):
         migrate_backup_tables(engine, conn)  # run twice
     assert not inspect(engine).has_table("backup_disks")
     assert not inspect(engine).has_table("backup_runs")
+
+
+def test_migrate_backup_tables_adds_pc_backup_platform_columns(tmp_path):
+    """A pre-platform pc_backup_entries table gains platform + SMB account columns."""
+    engine = _engine(tmp_path)
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE pc_backup_entries ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "name VARCHAR NOT NULL, username VARCHAR NOT NULL,"
+            "pc_label VARCHAR NOT NULL, dataset VARCHAR NOT NULL UNIQUE,"
+            "parent_dataset VARCHAR NOT NULL, client_spec VARCHAR NOT NULL DEFAULT '*', "
+            "token VARCHAR NOT NULL UNIQUE, snapshot_on_finish BOOLEAN DEFAULT 1, "
+            "retention INTEGER DEFAULT 72, created_at DATETIME, updated_at DATETIME, "
+            "last_seen_at DATETIME, last_bytes BIGINT, last_status VARCHAR, "
+            "last_error VARCHAR)"
+        ))
+        conn.execute(text(
+            "INSERT INTO pc_backup_entries "
+            "(name, username, pc_label, dataset, parent_dataset, client_spec, token) "
+            "VALUES ('alice-laptop', 'alice', 'laptop', "
+            "'tank/userbackups/alice/laptop', 'tank/userbackups', '*', 'tok')"
+        ))
+
+    engine2 = _engine(tmp_path)
+    with engine2.connect() as conn:
+        migrate_backup_tables(engine2, conn)
+        cols = {c["name"] for c in inspect(engine2).get_columns("pc_backup_entries")}
+        row = conn.execute(text(
+            "SELECT name, platform, smb_user, smb_password FROM pc_backup_entries"
+        )).fetchone()
+
+    assert {"platform", "smb_user", "smb_password"} <= cols
+    assert row is not None
+    assert row.name == "alice-laptop"
+    assert row.platform == "linux"
+    assert row.smb_user is None
+    assert row.smb_password is None
 
 
 def _seed_legacy_backup_state(conn):

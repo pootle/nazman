@@ -59,6 +59,9 @@ def test_backup_page_renders(client):
     # Running sessions get a live progress bar.
     assert "sessionProgressCell" in resp.text
     assert "<th>Progress</th>" in resp.text
+    # Waiting sessions get an answerable prompt.
+    assert "sessionPromptPanel" in resp.text
+    assert "respondBackupPrompt" in resp.text
 
 
 def test_backup_page_script_has_no_phantom_functions(client):
@@ -99,6 +102,61 @@ async def test_activate_backup_disk_route(client):
     svc.set_active_disk.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_respond_to_waiting_session_prompt(client, db_session):
+    """The prompt endpoint delivers the answer to the parked session worker."""
+    import asyncio
+
+    from nazman.models.backup_zfs import BackupGroup, BackupSession
+    from nazman.wiring import get_container
+
+    group = BackupGroup(name="Prompted")
+    db_session.add(group)
+    db_session.commit()
+    session = BackupSession(
+        group_id=group.id, trigger="full", status="waiting",
+        phase="awaiting_disk", error="No usable disk in backup set set 1.",
+    )
+    db_session.add(session)
+    db_session.commit()
+
+    svc = get_container().backup_groups
+    svc._prompts[session.id] = {
+        "event": asyncio.Event(), "response": None,
+        "options": ["retry", "skip", "abort"],
+    }
+    try:
+        resp = client.post(
+            f"/api/backup-groups/sessions/{session.id}/respond",
+            json={"action": "skip"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["action"] == "skip"
+        assert svc._prompts[session.id]["response"] == "skip"
+
+        resp = client.post(
+            f"/api/backup-groups/sessions/{session.id}/respond",
+            json={"action": "defer"},
+        )
+        assert resp.status_code == 400
+        assert "Allowed responses" in resp.json()["detail"]
+    finally:
+        svc._prompts.pop(session.id, None)
+
+    # A session that is not waiting cannot be answered.
+    session.status = "success"
+    db_session.commit()
+    resp = client.post(
+        f"/api/backup-groups/sessions/{session.id}/respond",
+        json={"action": "retry"},
+    )
+    assert resp.status_code == 400
+    assert "not waiting" in resp.json()["detail"]
+
+    resp = client.post("/api/backup-groups/sessions/99999/respond", json={"action": "retry"})
+    assert resp.status_code == 400
+
+
 def test_frontend_calls_no_removed_backup_endpoints():
     """api.js is loaded by every page, so a stale binding there breaks silently.
 
@@ -115,3 +173,38 @@ def test_restore_page_renders(client):
     resp = client.get("/restore")
     assert resp.status_code == 200
     assert "Rebuild This System" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_get_set_backups_endpoint(client, db_session):
+    """The set's Backups popup endpoint is wired to the service."""
+    from nazman.models.backup_zfs import BackupGroup, BackupSet
+
+    group = BackupGroup(name="SetBackedUp")
+    db_session.add(group)
+    db_session.commit()
+    bset = BackupSet(group_id=group.id, position=0, label="set 1")
+    db_session.add(bset)
+    db_session.commit()
+
+    with override_manager(get_backup_group_service) as mock:
+        mock.list_set_backups = AsyncMock(return_value={
+            "set_id": bset.id, "label": "set 1", "backups": [],
+            "total_bytes": 0, "config_backups": [],
+        })
+        response = client.get(f"/api/backup-groups/{group.id}/sets/{bset.id}/backups")
+        assert response.status_code == 200, response.text
+        assert response.json()["label"] == "set 1"
+        mock.list_set_backups.assert_awaited_once()
+        assert mock.list_set_backups.await_args.args[1] == bset.id
+
+
+@pytest.mark.asyncio
+async def test_get_set_backups_unknown_set(client, db_session):
+    from nazman.models.backup_zfs import BackupGroup
+
+    group = BackupGroup(name="SetBackedUpBare")
+    db_session.add(group)
+    db_session.commit()
+    response = client.get(f"/api/backup-groups/{group.id}/sets/99999/backups")
+    assert response.status_code == 400

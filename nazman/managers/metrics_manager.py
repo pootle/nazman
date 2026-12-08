@@ -21,6 +21,8 @@ import psutil
 
 from ..config import get_settings
 from ..utils import zfs_query
+from ..utils.devices import normalize_base_name
+from ..utils.temperature import read_disk_temperature
 from .metrics_store import SYSTEM_POOL
 
 Sample = Dict[str, Any]  # {"ts": float, "value": float}
@@ -37,17 +39,21 @@ class MetricsManager:
         self._buffers: DefaultDict[str, Deque[Sample]] = defaultdict(lambda: deque())
         self._collectors: Dict[str, Callable] = {}
         self._task: Optional[asyncio.Task] = None
+        self._temp_task: Optional[asyncio.Task] = None
         self._started = False
         self._zfs = zfs
         self._store = store
         self._default_size = get_settings().monitoring_history_size
         self._interval = get_settings().monitoring_refresh_interval
+        self._temp_interval = get_settings().monitoring_temperature_interval
         # Latest captured values, used to persist samples to the metrics store.
         self._latest: Dict[str, float] = {}
         self._last_disk_values: Dict[str, float] = {}
         self._pool_disks_map: Dict[str, List[str]] = {}
         self._pool_cache_ts: float = 0.0
         self._pool_cache_secs: float = 60.0
+        # Latest SMART temperature (°C) per base disk name (in-memory only).
+        self._latest_temps: Dict[str, int] = {}
 
     # ── Registration ────────────────────────────────────────────────────
 
@@ -73,6 +79,7 @@ class MetricsManager:
         # Take an immediate sample so buffers are populated right away
         self.sample()
         self._task = asyncio.create_task(self._record_loop())
+        self._temp_task = asyncio.create_task(self._temperature_loop())
         try:
             await asyncio.sleep(0)  # let the task get scheduled
         except asyncio.CancelledError:
@@ -83,15 +90,17 @@ class MetricsManager:
         if not self._started:
             return
         self._started = False
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                pass
-            self._task = None
+        for task in (self._task, self._temp_task):
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+        self._task = None
+        self._temp_task = None
 
     async def _record_loop(self) -> None:
         while self._started:
@@ -99,6 +108,46 @@ class MetricsManager:
             if self._started:
                 self.sample()
                 await self._after_sample()
+
+    async def _temperature_loop(self) -> None:
+        """Poll disk temperatures on their own (slower) cadence."""
+        while self._started:
+            try:
+                await self.collect_temperatures()
+            except Exception:
+                pass
+            await asyncio.sleep(self._temp_interval)
+
+    async def collect_temperatures(self) -> Dict[str, int]:
+        """Read SMART temperatures for every disk backing an imported pool.
+
+        Disks are discovered from live ZFS state (not the DB pool list) so a
+        disk is polled as soon as its pool is imported.  Returns the latest
+        readings keyed by base disk name; unreadable disks are skipped.
+        """
+        if self._zfs is None:
+            return {}
+        try:
+            members = await self._zfs.get_pool_members()
+        except Exception:
+            return {}
+        bases = set()
+        for path in members:
+            base = normalize_base_name(path)
+            if base:
+                bases.add(base)
+        self._latest_temps = {}
+        for base in sorted(bases):
+            temp = await read_disk_temperature(f"/dev/{base}")
+            if temp is None:
+                continue
+            self._latest_temps[base] = temp
+            self._push(f"temp_{base}", temp)
+        return dict(self._latest_temps)
+
+    def latest_temperatures(self) -> Dict[str, int]:
+        """Latest temperature (°C) per base disk name."""
+        return dict(self._latest_temps)
 
     # ── Persistence (to metrics store) ──────────────────────────────────
 

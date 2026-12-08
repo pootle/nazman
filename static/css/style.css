@@ -184,6 +184,9 @@ body {
     gap: 10px;
 }
 
+.card-header h2.card-toggle { cursor: pointer; user-select: none; }
+.card-collapsed .card-body { display: none; }
+
 .card-body {
     padding: 20px;
 }
@@ -400,9 +403,100 @@ body {
 .badge-role-pool { background-color: #2980b9; color: white; }
 .badge-role-more { background-color: #34495e; color: white; }
 .badge-role-backup { background-color: #16a085; color: white; }
-.badge-role-unused { background-color: #95a5a6; color: white; }
+.badge-role-unknown { background-color: #95a5a6; color: white; }
 .badge-role-dead { background-color: #c0392b; color: white; }
 .badge-role-removed { background-color: #7f8c8d; color: white; }
+
+/* Role-column filter funnel (disks screen) */
+.role-filter-btn {
+    background: none;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 0 4px;
+    font-size: 0.85em;
+}
+.role-filter-btn:hover,
+.role-filter-btn.active { color: var(--primary-color); }
+.role-filter-th { position: relative; }
+.role-filter-menu {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    z-index: 50;
+    background: var(--card-bg, #2c3e50);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 8px;
+    min-width: 160px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+    margin-top: 4px;
+    text-align: left;
+    font-weight: normal;
+}
+.role-filter-item {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    padding: 3px 4px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.role-filter-actions {
+    display: flex;
+    gap: 6px;
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-color);
+}
+
+/* Per-disk background job row (Test/Wipe progress under the disk row) */
+.disk-job-row > td { padding-top: 0; }
+.disk-job {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 8px;
+    font-size: 0.9em;
+}
+.disk-job-label { white-space: nowrap; }
+.disk-job-meta { white-space: nowrap; font-size: 0.85em; }
+.disk-job-bar {
+    flex: 1;
+    max-width: 320px;
+    height: 8px;
+    background: var(--border-color);
+    border-radius: 4px;
+    overflow: hidden;
+}
+.disk-job-bar-fill {
+    height: 100%;
+    background: var(--primary-color);
+    transition: width 0.3s;
+}
+.disk-job-bar-indeterminate .disk-job-bar-fill {
+    width: 40%;
+    animation: indeterminate 1.2s ease-in-out infinite;
+}
+.disk-job-done { color: #27ae60; }
+.disk-job-failed { color: #e74c3c; }
+.disk-job-cancelled { color: var(--text-muted); }
+
+/* Text utilities used across screens */
+.text-muted { color: var(--text-muted); }
+.text-danger { color: #e74c3c; }
+.text-success { color: #27ae60; }
+.badge-spindown { background-color: #16a085; color: white; }
+
+/* Disk watcher event feed (Backup + Disks pages) */
+.disk-events {
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-color);
+}
+.disk-events-title { font-weight: 600; margin-bottom: 6px; }
+.disk-event { padding: 3px 0; font-size: 0.92em; }
+.disk-event .text-muted { font-size: 0.85em; margin-left: 6px; }
 
 /* Backup disk probe state (free column on the disks page) */
 .badge-state-mounted { background-color: #27ae60; color: white; }
@@ -552,6 +646,15 @@ body {
 .backup-set.set-active { border-left-color: #27ae60; }
 .backup-set .sched-head { flex-wrap: wrap; }
 .badge-active { background-color: #27ae60; color: white; }
+.backup-prompt {
+    border: 1px solid #e0b04a;
+    border-left: 3px solid #f39c12;
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin: 8px 0;
+    background: #fff8ec;
+}
+.backup-prompt p { margin: 4px 0 0; }
 .set-usage { margin: 4px 0 8px; }
 .usage-bar {
     height: 6px;
@@ -561,6 +664,10 @@ body {
 }
 .usage-fill { height: 100%; background: #3498db; }
 .usage-fill.usage-danger { background: #e74c3c; }
+.usage-fill.usage-unknown {
+    width: 100%;
+    background: repeating-linear-gradient(45deg, #c9ced3 0 5px, #e4e6e8 5px 10px);
+}
 
 /* Forms */
 .form-group {
@@ -945,6 +1052,7 @@ code.event-cmd {
 .alert-success { background-color: var(--success-color); }
 .alert-error { background-color: var(--danger-color); }
 .alert-warning { background-color: var(--warning-color); }
+.alert-info { background-color: var(--primary-color); }
 
 /* Message history modal */
 .message-entry {
@@ -1231,6 +1339,65 @@ code.event-cmd {
 .history-controls .btn-sm.active {
     background: var(--primary-color, #3498db);
     color: #fff;
+}
+.disk-picker {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    justify-content: flex-end;
+}
+.disk-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+    background: var(--card-bg);
+    color: var(--text-muted, #888);
+}
+.disk-chip input {
+    display: none;
+}
+.disk-chip.selected {
+    border-color: var(--primary-color, #3498db);
+    color: var(--primary-color, #3498db);
+    background: rgba(52, 152, 219, 0.08);
+}
+.temp-tiles {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+.temp-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 8px 14px;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: var(--card-bg);
+    min-width: 72px;
+}
+.temp-disk {
+    font-size: 12px;
+    color: var(--text-muted, #888);
+}
+.temp-value {
+    font-size: 18px;
+    font-weight: 600;
+}
+.temp-value.temp-ok { color: #27ae60; }
+.temp-value.temp-warn { color: #f39c12; }
+.temp-value.temp-hot { color: #e74c3c; }
+.temp-value.temp-none { color: var(--text-muted, #888); }
+.mon-temp-chart {
+    height: 180px;
+    margin-bottom: 8px;
 }
 
 /* ── Metric logging operation card ───────────────────────────── */

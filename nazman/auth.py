@@ -11,7 +11,10 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 # JWT settings
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 30
+# A week, not half an hour: this is a single-password LAN appliance, and a
+# short lifetime kept expiring mid-operation, stranding the UI in a
+# signed-out state where every action failed until the user noticed.
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7
 
 security = HTTPBearer(auto_error=False)
 

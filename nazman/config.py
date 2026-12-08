@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     monitoring_refresh_interval: int = 5
     monitoring_history_size: int = 12
     monitoring_enable_websocket: bool = True
+    monitoring_temperature_interval: int = 60
     network_interface: str = ""
 
     # Alerting (Telegram)
@@ -40,6 +41,9 @@ class Settings(BaseSettings):
     metrics_log_enabled: bool = False
     metrics_log_retention_days: int = 30
     metrics_log_path: str = "/var/lib/nazman/metrics.db"
+
+    # Disk power management
+    disk_spindown_minutes: int = 10  # idle standby timer for rotational non-pool disks; 0 disables
 
     # Command log
     command_log_size: int = 25

@@ -68,6 +68,6 @@ Once a dataset exists you can:
 
 - **Share it** over NFS and/or SMB — see [Share Data](shares).
 - **Snapshot it** — see [Snapshots](snapshots).
-- **Back it up** to an external disk — see [Set Up Backups](backup).
+- **Back it up** to an external disk — see [Set Up NAS Backups](backup).
 
 Next: [Share Data (NFS & SMB)](shares)

@@ -94,6 +94,10 @@ class NasManAPI {
         return this.request('GET', '/api/disks/');
     }
 
+    async getDiskWatch() {
+        return this.request('GET', '/api/disks/watch');
+    }
+
     async getDisk(id) {
         return this.request('GET', `/api/disks/${id}`);
     }
@@ -130,8 +134,21 @@ class NasManAPI {
         return this.request('DELETE', `/api/disks/${diskId}`);
     }
 
-    async secureWipeDisk(diskId) {
-        return this.request('POST', `/api/disks/${diskId}/secure-wipe`);
+    async testDisk(diskId, opts = {}) {
+        return this.request('POST', `/api/disks/${diskId}/test`, {
+            two_pattern: opts.twoPattern !== false,
+            retain_knowledge: !!opts.retainKnowledge
+        });
+    }
+
+    async secureWipeDisk(diskId, opts = {}) {
+        return this.request('POST', `/api/disks/${diskId}/secure-wipe`, {
+            retain_knowledge: !!opts.retainKnowledge
+        });
+    }
+
+    async cancelDiskJob(diskId) {
+        return this.request('POST', `/api/disks/${diskId}/cancel-job`);
     }
 
     async resurrectDisk(diskId) {
@@ -224,6 +241,24 @@ class NasManAPI {
 
     async installNfs() {
         return this.request('POST', '/api/nfs/install');
+    }
+
+    // PC backups
+    async getPcBackups() {
+        return this.request('GET', '/api/pc-backups');
+    }
+
+    async createPcBackup(data) {
+        return this.request('POST', '/api/pc-backups', data);
+    }
+
+    async updatePcBackup(id, data) {
+        return this.request('PATCH', `/api/pc-backups/${id}`, data);
+    }
+
+    async deletePcBackup(id, destroyDataset = false) {
+        const qs = destroyDataset ? '?destroy_dataset=true' : '';
+        return this.request('DELETE', `/api/pc-backups/${id}${qs}`);
     }
 
     // SMB
@@ -389,6 +424,10 @@ class NasManAPI {
         return this.request('GET', `/api/backup-groups/${groupId}/sets`);
     }
 
+    async getSetBackups(groupId, setId) {
+        return this.request('GET', `/api/backup-groups/${groupId}/sets/${setId}/backups`);
+    }
+
     async updateGroupSet(groupId, setId, payload) {
         return this.request('PATCH', `/api/backup-groups/${groupId}/sets/${setId}`, payload);
     }
@@ -427,6 +466,10 @@ class NasManAPI {
 
     async listAllBackupSessions() {
         return this.request('GET', '/api/backup-groups/sessions/all');
+    }
+
+    async respondBackupSession(sessionId, action) {
+        return this.request('POST', `/api/backup-groups/sessions/${sessionId}/respond`, { action });
     }
 
     // Disk partition layout (system rebuild)
@@ -566,11 +609,6 @@ class NasManAPI {
     }
 
     _showLoginModal() {
-        if (this._loginActive) {
-            return;
-        }
-        this._loginActive = true;
-
         const modal = document.getElementById('login-modal');
         const password = document.getElementById('login-password');
         const errorEl = document.getElementById('login-error');
@@ -579,6 +617,13 @@ class NasManAPI {
         if (!modal || !password || !loginBtn) {
             return;
         }
+        // Re-show even when a previous display is still flagged active:
+        // queued requests are waiting on a login, and a modal hidden by
+        // some other path can never deliver it.
+        if (this._loginActive && modal.style.display !== 'none') {
+            return;
+        }
+        this._loginActive = true;
 
         const hideError = () => { if (errorEl) errorEl.style.display = 'none'; };
 

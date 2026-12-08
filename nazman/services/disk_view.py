@@ -22,10 +22,11 @@ from ..utils.devices import (
 class DiskViewService:
     """Builds the enriched disk listings consumed by the disks API."""
 
-    def __init__(self, disk, zfs, zfs_backup) -> None:
+    def __init__(self, disk, zfs, zfs_backup, watch=None) -> None:
         self.disk = disk
         self.zfs = zfs
         self.zfs_backup = zfs_backup
+        self.watch = watch
 
     def get_disk_or_404(self, db: Session, disk_id: int) -> Disk:
         return self.disk.get_disk(db, disk_id)
@@ -79,13 +80,14 @@ class DiskViewService:
                     rec = backup_map[disk.id]
                     role, role_detail, backup_state = "backup", rec.get("label"), rec.get("status")
                 else:
-                    role, role_detail, backup_state = "unused", None, None
+                    role, role_detail, backup_state = "unknown", None, None
 
             disk_usage = usage.get(disk.id, {})
             entry = get_device_entry(disk) or {}
+            device_name = entry.get("device_name") or get_device_name(disk)
             views.append({
                 "disk": disk,
-                "device_name": entry.get("device_name") or get_device_name(disk),
+                "device_name": device_name,
                 "device_path": entry.get("device_path") or get_device_path(disk),
                 "partition_count": disk_usage.get("partition_count", 0),
                 "free_percent": disk_usage.get("free_percent"),
@@ -94,6 +96,7 @@ class DiskViewService:
                 "pools": pools if role == "pool" else [],
                 "backup_state": backup_state,
                 "zfs_errors": error_counts.get(disk.id),
+                "power": self.watch.power_for(device_name) if self.watch else None,
             })
         return views
 
