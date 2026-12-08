@@ -66,6 +66,12 @@ notepad "$HOME\.config\nazman-backup.conf"
 If you are unsure, leave the defaults. Save the file after editing; changes apply
 to every run, manual and automatic.
 
+> **Info:** The next time you run the script after changing the settings file,
+> it checks the folders you list and prints a note if any of them are on a
+> removable (USB) disk or are network folders — so you can see exactly what
+> will be included in your backups. (A USB *hard disk* usually looks like a
+> normal local disk to Windows, so it is not flagged.)
+
 ## Step 4 — make it automatic (recommended)
 
 To back up on a schedule without thinking about it:

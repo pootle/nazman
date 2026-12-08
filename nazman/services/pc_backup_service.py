@@ -44,6 +44,14 @@ _NAME_MAX = 100
 _RETENTION_MAX = 1000
 _PLATFORMS = ("linux", "windows")
 
+
+def _human_bytes(n: int) -> str:
+    value = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+
 # The client script is generated per entry. @@PLACEHOLDER@@ markers are
 # substituted by render_script(); everything else (including bash $vars and
 # the quoted heredocs) is shipped verbatim.
@@ -428,6 +436,7 @@ $TaskName    = 'nazman-backup-@@SLUG@@'
 $ConfPath   = Join-Path $env:USERPROFILE '.config\nazman-backup.conf'
 $StateDir   = Join-Path $env:LOCALAPPDATA 'nazman-backup'
 $LogFile    = Join-Path $StateDir 'backup.log'
+$ConfHashFile = Join-Path $StateDir 'settings.sha256'
 $ScriptPath = $MyInvocation.MyCommand.Path
 $RemotePath = "\\$NasHost\$ShareName"
 
@@ -516,9 +525,16 @@ function Write-LogLine([string]$Message) {
     Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
 }
 
-function Report-Heartbeat([string]$Status, $Bytes, [string]$ErrMsg) {
+# Run messages on the console carry a wall-clock stamp, like the log file,
+# so output from different runs can be told apart at a glance.
+function Write-Stamped([string]$Message) {
+    Write-Host ('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message)
+}
+
+function Report-Heartbeat([string]$Status, $Bytes, $ChangedBytes, [string]$ErrMsg) {
     $payload = @{ token = $Token; status = $Status }
     if ($null -ne $Bytes) { $payload['bytes'] = [long]$Bytes }
+    if ($null -ne $ChangedBytes) { $payload['changed_bytes'] = [long]$ChangedBytes }
     if ($ErrMsg) { $payload['error'] = $ErrMsg }
     try {
         Invoke-RestMethod -Method Post -TimeoutSec 20 `
@@ -526,7 +542,7 @@ function Report-Heartbeat([string]$Status, $Bytes, [string]$ErrMsg) {
             -ContentType 'application/json' `
             -Body ($payload | ConvertTo-Json -Compress) | Out-Null
     } catch {
-        Write-Host "Note: could not report to NAZMan at $ServerUrl (your backup is unaffected)."
+        Write-Stamped "Note: could not report to NAZMan at $ServerUrl (your backup is unaffected)."
     }
 }
 
@@ -536,7 +552,14 @@ function Report-Heartbeat([string]$Status, $Bytes, [string]$ErrMsg) {
 # console output and the log are unaffected.
 function Show-Toast([string]$Title, [string]$Body) {
     try {
-        if ($Body.Length -gt 160) { $Body = $Body.Substring(0, 157) + '...' }
+        # Safety net: Windows itself clips long toast text, so every call
+        # site keeps bodies short; if one ever slips through, cut on a word
+        # boundary rather than mid-word.
+        if ($Body.Length -gt 160) {
+            $cut = $Body.Substring(0, 157).LastIndexOf(' ')
+            if ($cut -lt 100) { $cut = 157 }
+            $Body = $Body.Substring(0, $cut) + '...'
+        }
         [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
         [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
         [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
@@ -598,22 +621,82 @@ function Format-Size($Bytes) {
     return "$Bytes B"
 }
 
+# Classify a source folder's storage. UNC paths are network folders; for
+# drive-letter paths, ask Windows what kind of drive holds them. Only the
+# cases worth warning about return a message.
+function Get-SourceWarning([string]$Src) {
+    if ($Src.StartsWith('\\')) {
+        return "Note: $Src is a network folder -- it will be copied over the network."
+    }
+    if (-not (Test-Path -LiteralPath $Src)) { return $null }
+    try {
+        $root = [System.IO.Path]::GetPathRoot($Src)
+        $type = (New-Object System.IO.DriveInfo($root)).DriveType
+    } catch {
+        return $null
+    }
+    if ($type -eq [System.IO.DriveType]::Removable) {
+        return "Note: $Src is on a removable (USB) disk -- it will be backed up whenever the disk is attached."
+    }
+    if ($type -eq [System.IO.DriveType]::Network) {
+        return "Note: $Src is on a mapped network drive -- it will be copied over the network."
+    }
+    return $null
+}
+
+# When the settings file is first seen or has changed since the last run,
+# check the folders it lists and warn about anything on a USB disk or a
+# network folder. The hash file is what tells "changed" from "unchanged".
+function Check-SettingsChanges {
+    if (-not (Test-Path -LiteralPath $ConfPath)) { return }
+    $hash = (Get-FileHash -LiteralPath $ConfPath -Algorithm SHA256).Hash
+    $saved = $null
+    if (Test-Path -LiteralPath $ConfHashFile) {
+        $saved = Get-Content -LiteralPath $ConfHashFile -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+    }
+    if ($saved -eq $hash) { return }
+    foreach ($src in $SOURCES) {
+        $warning = Get-SourceWarning $src
+        if ($warning) { Write-Stamped $warning }
+    }
+    if (-not (Test-Path -LiteralPath $StateDir)) {
+        New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    }
+    Set-Content -LiteralPath $ConfHashFile -Value $hash -Encoding UTF8
+}
+
 function Copy-SourceToShare([string]$Src) {
     $base = Split-Path $Src -Leaf
     $dest = Join-SharePath $base
-    Write-Host "== Backing up $Src\ to your NAS backup folder ($base\) =="
+    Write-Stamped "== Backing up $Src\ to your NAS backup folder ($base\) =="
     $rcArgs = @($Src, $dest, '/E', '/XJ', '/R:2', '/W:5', '/NP')
     foreach ($ex in $EXCLUDES) { $rcArgs += @('/XD', $ex) }
     if ($MIRROR -eq 1) {
-        Write-Host 'MIRROR mode is on: files you delete here will also be deleted on the NAS.'
+        Write-Stamped 'MIRROR mode is on: files you delete here will also be deleted on the NAS.'
         $rcArgs += '/MIR'
     }
-    & robocopy @rcArgs
+    # Tee keeps robocopy's output live on the console and collects the lines
+    # so the trailing summary can be parsed; Write-Host means nothing leaks
+    # into the function's output stream.
+    $rcLines = $null
+    & robocopy @rcArgs | Tee-Object -Variable rcLines | ForEach-Object { Write-Host $_ }
     $code = $LASTEXITCODE
     # robocopy exit codes 0-7 are success variants; 8 and above are errors.
     if ($code -ge 8) {
         throw "robocopy failed for $Src (exit code $code)"
     }
+    # The summary's "Bytes" row lists Total, Copied, Skipped, Mismatch,
+    # FAILED, Extras -- the second number is what this run copied. A localised
+    # Windows may not label the row "Bytes"; $null then means "unknown".
+    foreach ($line in $rcLines) {
+        if ($line -match '^\s*Bytes\s*:') {
+            $nums = @($line -split '\s+' | Where-Object { $_ -match '^\d+$' })
+            if ($nums.Count -ge 2) { return [long]$nums[1] }
+            return $null
+        }
+    }
+    return $null
 }
 
 function Invoke-Backup {
@@ -622,30 +705,36 @@ function Invoke-Backup {
     }
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-Host "== NAZMan backup: $EntryName -- started =="
+    Write-Stamped "== NAZMan backup: $EntryName -- started =="
     Show-Toast 'Backup started' "NAZMan backup: $EntryName is copying your files to the NAS."
 
     try {
         Connect-Share
     } catch {
         $msg = $_.Exception.Message
-        Write-Host $msg
+        Write-Stamped $msg
         Write-LogLine "FAILED: $msg"
-        Show-Toast 'Backup failed' "NAZMan backup: $EntryName -- $msg"
-        Report-Heartbeat 'error' $null $msg
+        Show-Toast 'Backup failed' "NAZMan backup: $EntryName could not reach the NAS -- see the log for details."
+        Report-Heartbeat 'error' $null $null $msg
         return $false
     }
 
     $failed = $false
     $errMsg = ''
+    $changed = 0L
+    $changedKnown = $false
     try {
         foreach ($src in $SOURCES) {
             if (-not (Test-Path -LiteralPath $src)) {
-                Write-Host "Skipping missing folder: $src"
+                Write-Stamped "Skipping missing folder: $src"
                 continue
             }
             try {
-                Copy-SourceToShare $src
+                $srcChanged = Copy-SourceToShare $src
+                if ($null -ne $srcChanged) {
+                    $changed += $srcChanged
+                    $changedKnown = $true
+                }
             } catch {
                 $failed = $true
                 $errMsg = $_.Exception.Message
@@ -657,9 +746,9 @@ function Invoke-Backup {
     }
 
     if ($failed) {
-        Write-Host "Backup finished with errors: $errMsg"
-        Show-Toast 'Backup failed' "NAZMan backup: $EntryName -- $errMsg"
-        Report-Heartbeat 'error' $null $errMsg
+        Write-Stamped "Backup finished with errors: $errMsg"
+        Show-Toast 'Backup failed' "NAZMan backup: $EntryName -- backup had errors; see the log for details."
+        Report-Heartbeat 'error' $null $null $errMsg
         return $false
     }
 
@@ -672,11 +761,18 @@ function Invoke-Backup {
         if ($null -ne $sum) { $bytes += [long]$sum }
     }
     $human = Format-Size $bytes
+    $changedPart = ''
+    if ($changedKnown) { $changedPart = "; $(Format-Size $changed) new or changed this run" }
     $took = Format-Duration $sw.Elapsed
-    Write-LogLine "OK: backup complete ($human on the NAS, $took)"
-    Write-Host "Backup complete. Your files are on the NAS ($human) in $took."
-    Show-Toast 'Backup finished' "NAZMan backup: $EntryName -- $human copied in $took."
-    Report-Heartbeat 'success' $bytes ''
+    Write-LogLine "OK: backup complete ($human$changedPart, $took)"
+    Write-Stamped "Backup complete. Your files are on the NAS ($human$changedPart) in $took."
+    if ($changedKnown) {
+        $toastBody = "NAZMan backup: $EntryName -- $(Format-Size $changed) new or changed in $took ($human total)."
+    } else {
+        $toastBody = "NAZMan backup: $EntryName -- $human copied in $took."
+    }
+    Show-Toast 'Backup finished' $toastBody
+    Report-Heartbeat 'success' $bytes $changed ''
     return $true
 }
 
@@ -804,12 +900,13 @@ if (Test-Path -LiteralPath $ConfPath) {
         exit 1
     }
 }
+Check-SettingsChanges
 
 switch ($action) {
     'run' {
         $mutex = New-Object System.Threading.Mutex($false, "nazman-backup-@@SLUG@@")
         if (-not $mutex.WaitOne(0)) {
-            Write-Host 'Another backup run is already in progress; exiting.'
+            Write-Stamped 'Another backup run is already in progress; exiting.'
             exit 0
         }
         $ok = $false
@@ -1100,6 +1197,7 @@ class PcBackupService:
         *,
         status: str,
         bytes_transferred: Optional[int] = None,
+        changed_bytes: Optional[int] = None,
         error: Optional[str] = None,
     ) -> PcBackupEntry:
         entry.last_seen_at = datetime.now(timezone.utc)
@@ -1120,7 +1218,7 @@ class PcBackupService:
                 entry.last_error = f"snapshot failed: {exc}"
                 db.commit()
 
-        self._journal_heartbeat(entry, status, bytes_transferred)
+        self._journal_heartbeat(entry, status, bytes_transferred, changed_bytes)
         return entry
 
     @staticmethod
@@ -1128,6 +1226,7 @@ class PcBackupService:
         entry: PcBackupEntry,
         status: str,
         bytes_transferred: Optional[int],
+        changed_bytes: Optional[int] = None,
     ) -> None:
         """Journal a finished run so the notification bell/message history
         shows it, the same way NAS backup sessions are journaled. A failure
@@ -1136,6 +1235,8 @@ class PcBackupService:
             level = "success"
             title = "PC backup finished"
             message = f"Backup '{entry.name}' completed"
+            if changed_bytes is not None:
+                message += f" ({_human_bytes(changed_bytes)} new or changed)"
             if entry.last_error:
                 message += f" ({entry.last_error})"
         else:

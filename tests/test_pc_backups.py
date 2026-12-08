@@ -520,6 +520,23 @@ async def test_record_heartbeat_error_journals_notification(db_session):
 
 
 @pytest.mark.asyncio
+async def test_record_heartbeat_success_journal_shows_changed_bytes(db_session):
+    entry = _entry(db_session)
+    service = _service(snapshot=AsyncMock())
+
+    with patch("nazman.services.pc_backup_service.notification_store") as store:
+        await service.record_heartbeat(
+            db_session, entry, status="success", bytes_transferred=1234,
+            changed_bytes=2 * 1024 ** 3,
+        )
+
+    kwargs = store.add.call_args.kwargs
+    assert "2.0 GB new or changed" in kwargs["message"]
+    # The bell's bytes meta stays the total size, not the run delta.
+    assert kwargs["bytes"] == 1234
+
+
+@pytest.mark.asyncio
 async def test_retention_prunes_only_old_auto_snapshots(db_session):
     ds = "tank/userbackups/alice/laptop"
     listing = "\n".join([
@@ -598,8 +615,11 @@ def test_render_windows_script_substitutes_all_placeholders(db_session):
     assert "$SmbPassword = 'pw123'" in script
     for needle in ("robocopy", "Invoke-RestMethod", "Register-ScheduledTask",
                    "net use", "--install-scheduler", "--install-shortcut",
-                   "--remove-shortcut", "Show-Toast",
-                   "Windows.UI.Notifications", "Start Menu", "WScript.Shell"):
+                   "--remove-shortcut", "Show-Toast", "Write-Stamped",
+                   "Windows.UI.Notifications", "Start Menu", "WScript.Shell",
+                   "Check-SettingsChanges", "Get-SourceWarning",
+                   "Get-FileHash", "System.IO.DriveInfo", "Tee-Object",
+                   "changed_bytes"):
         assert needle in script, needle
     # One toast per run lifecycle point: start, connect failure, copy
     # failure, success.
@@ -879,13 +899,15 @@ async def test_api_heartbeat_valid_token_records(client):
         mock.record_heartbeat = AsyncMock(return_value=entry)
         resp = client.post(
             "/api/pc-backups/heartbeat",
-            json={"token": "tok", "status": "success", "bytes": 42},
+            json={"token": "tok", "status": "success", "bytes": 42,
+                  "changed_bytes": 7},
         )
     assert resp.status_code == 200
     assert resp.json() == {"ok": True}
     kwargs = mock.record_heartbeat.await_args.kwargs
     assert kwargs["status"] == "success"
     assert kwargs["bytes_transferred"] == 42
+    assert kwargs["changed_bytes"] == 7
 
 
 # ── Pages ────────────────────────────────────────────────────────────────

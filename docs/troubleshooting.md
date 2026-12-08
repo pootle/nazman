@@ -22,6 +22,7 @@ disappear.
 | **Pool **DEGRADED** on Dashboard / Pools** | A device in the vdev is missing or failed. Data is intact on mirror/RAIDZ. See [Handle a Disk Failure](disk-failure): find the device in **Details**, fit a replacement, `zpool replace`, let it resilver. |
 | **Pool **FAULTED** / **UNAVAIL**** | A device is unusable (FAULTED) or the pool's vdevs are offline (UNAVAIL). No redundancy left — restore from backup to a fresh pool ([Recover a Complete System](recover-system)). |
 | **Disk shows **not present** then **removed**** | Linux re-numbered devices or the disk is gone. NAZMan tracks by stable identity, so the pool vdevs are unaffected. **Resurrect** if it returns. |
+| **Swapped a disk in a USB caddy — the new one does not appear** | Multi-bay USB docks often do not report hot-swaps: the removed disk can keep showing while the new one stays invisible, however often you **Refresh**. Power-cycle the dock (or unplug and reconnect its USB cable), then **Refresh** the **Disks** page. |
 | **SMART **Health **failing**** | Back the data up now, then plan a replacement. |
 | **Scrub shows errors** | `zpool status` after a scrub reports checksum errors. Replace the offending device (likely the disk with errors in the scrub column) before it degrades further. |
 
