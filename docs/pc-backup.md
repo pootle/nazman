@@ -103,7 +103,7 @@ The backup datasets hold the only copy of your users' files, so back them up too
 2. Back it up **daily**. NAZMan streams backups recursively, so one run covers
    every user/machine dataset under the parent.
 3. Unchanged days cost nothing — NAZMan automatically skips (and discards)
-   snapshots with no changes.
+   snapshots when nothing has changed in the parent or any dataset under it.
 
 The **PC Backups** page shows which NAS backup groups cover each entry; an
 **⚠ not covered** marker means the dataset is not yet in any backup group.

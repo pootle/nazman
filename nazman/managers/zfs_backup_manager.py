@@ -1135,17 +1135,32 @@ class ZfsBackupManager:
         return free is not None and free >= needed_bytes
 
     # ── Backup engine -------------------------------------------------------
-    async def _has_changes(self, base_snapshot: str, snap: str) -> bool:
-        """Check if there are any file-level differences between two snapshots."""
+    async def _has_changes(self, dataset_name: str, base_snapshot: str) -> bool:
+        """Has anything in the dataset's tree been written since ``base_snapshot``?
+
+        The stream is recursive (``send -R``), so every descendant has to be
+        checked: a parent that only holds mountpoints never changes itself.
+        ``zfs diff`` covers a single filesystem; ``written@<snap>`` reports
+        each one, volumes and unmounted datasets included.  Only an explicit
+        zero counts as unchanged - a child created since the base has no such
+        snapshot and reports ``-`` - so any doubt means a backup is taken.
+        """
+        prop = f"written@{base_snapshot.rsplit('@', 1)[-1]}"
         try:
             stdout, _stderr, rc = await run_zfs(
-                "diff", base_snapshot, snap, timeout=120, check=False,
+                "get", "-Hp", "-r", "-t", "filesystem,volume",
+                "-o", "name,value", prop, dataset_name,
+                timeout=120, check=False, op="read",
             )
-            if rc != 0:
-                return True
-            return bool(stdout.strip())
         except Exception:
             return True
+        written = {}
+        for line in stdout.splitlines():
+            name, _, value = line.partition("\t")
+            written[name] = value.strip()
+        if rc != 0 or dataset_name not in written:
+            return True
+        return any(value != "0" for value in written.values())
 
     async def backup_dataset(
         self, db: Session, rec: BackupDisk, run: BackupRun,
@@ -1200,9 +1215,10 @@ class ZfsBackupManager:
                 run.snapshot = snap
             db.commit()
 
-            # Zero-change detection for incremental backups.
+            # Zero-change detection for incremental backups.  Must follow the
+            # snapshot: taking it flushes pending writes into the counters.
             if backup_type == "incremental" and base_snapshot:
-                if not await self._has_changes(base_snapshot, snap):
+                if not await self._has_changes(run.dataset_name, base_snapshot):
                     run.status = "skipped"
                     run.error = None
                     run.base_snapshot = base_snapshot

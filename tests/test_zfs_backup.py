@@ -514,8 +514,8 @@ async def test_group_incremental_skips_when_no_changes(db_session, tmp_path, mon
 
     async def fake_run_zfs(*args, **kwargs):
         cmd = list(args)
-        if cmd and cmd[0] == "diff":
-            return ("", "", 0)  # no differences
+        if cmd and cmd[0] == "get" and "written@backup-old" in cmd:
+            return ("tank/media\t0\ntank/media/films\t0\n", "", 0)
         if cmd and cmd[0] == "list":
             if "-t" in cmd and "snapshot" in cmd:
                 return ("", "", 0)
@@ -539,6 +539,76 @@ async def test_group_incremental_skips_when_no_changes(db_session, tmp_path, mon
     assert session_row.datasets_skipped == 1
     run = db_session.query(BackupRun).order_by(BackupRun.id.desc()).first()
     assert run.status == "skipped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written, rc, changed", [
+    ("tank/pcs\t0\ntank/pcs/al\t0\ntank/pcs/al/laptop\t0\n", 0, False),
+    ("tank/pcs\t0\ntank/pcs/al\t0\ntank/pcs/al/laptop\t4096\n", 0, True),
+    ("tank/pcs\t0\ntank/pcs/al\t-\n", 0, True),
+    ("tank/pcs\t8192\ntank/pcs/al\t0\n", 0, True),
+    ("tank/pcs/al\t0\n", 0, True),
+    ("", 0, True),
+    ("tank/pcs\t0\n", 1, True),
+], ids=["all-zero", "grandchild-written", "new-child", "parent-written",
+        "parent-missing", "no-output", "command-failed"])
+async def test_has_changes_covers_the_whole_tree(written, rc, changed):
+    fake = AsyncMock(return_value=(written, "", rc))
+    with patch("nazman.managers.zfs_backup_manager.run_zfs", fake):
+        assert await zfs_backup_manager._has_changes("tank/pcs", "tank/pcs@backup-old") is changed
+    args = fake.await_args.args
+    assert args[0] == "get" and "-r" in args
+    assert args[-2:] == ("written@backup-old", "tank/pcs")
+
+
+@pytest.mark.asyncio
+async def test_has_changes_assumes_changed_when_the_check_raises():
+    fake = AsyncMock(side_effect=CommandError(command="zfs get", returncode=-1, stderr="timeout"))
+    with patch("nazman.managers.zfs_backup_manager.run_zfs", fake):
+        assert await zfs_backup_manager._has_changes("tank/pcs", "tank/pcs@backup-old") is True
+
+
+@pytest.mark.asyncio
+async def test_group_incremental_backs_up_changes_made_only_in_a_child(
+    db_session, tmp_path, monkeypatch,
+):
+    """A parent holding only mountpoints never changes; its children still do."""
+    group, sets, disks = _mk_group(db_session, tmp_path, datasets=("tank/pcs",))
+    db_session.get(BackupSet, sets[0].id).last_used_at = datetime.now(timezone.utc)
+    db_session.commit()
+    monkeypatch.setattr(Path, "is_mount", lambda self: True)
+    calls, sends = [], []
+
+    async def fake_run_zfs(*args, **kwargs):
+        calls.append(args)
+        if args[0] == "get" and "written@backup-old" in args:
+            return ("tank/pcs\t0\ntank/pcs/al\t0\ntank/pcs/al/laptop\t4096\n", "", 0)
+        if args[0] == "get":
+            return ("1000", "", 0)
+        return ("", "", 0)
+
+    async def fake_pipeline(stages, stdout_path=None, **kwargs):
+        sends.append(list(stages[0]))
+        return _fake_write(stages, stdout_path)
+
+    with patch("nazman.managers.zfs_backup_manager.run_zfs", side_effect=fake_run_zfs), \
+         patch("nazman.managers.zfs_backup_manager.run_pipeline", side_effect=fake_pipeline), \
+         patch("nazman.managers.zfs_backup_manager.run_command", new=AsyncMock()), \
+         patch.object(ZfsBackupManager, "_dataset_exists", new=AsyncMock(return_value=True)), \
+         patch.object(ZfsBackupManager, "mount_backup_disk", new=AsyncMock()), \
+         patch.object(ZfsBackupManager, "_record_manifest", new=AsyncMock()), \
+         patch.object(ZfsBackupManager, "set_anchor", new=AsyncMock(return_value="tank/pcs@backup-old")):
+        session = await backup_groups.start_session(db_session, group.id, "incremental")
+        await backup_groups.run_session(db_session, session.id)
+
+    run = db_session.query(BackupRun).order_by(BackupRun.id.desc()).first()
+    assert (run.status, run.backup_type) == ("success", "incremental")
+    assert db_session.get(BackupSession, session.id).datasets_skipped == 0
+    assert sends == [["zfs", "send", "-c", "-R", "-i", "tank/pcs@backup-old", run.snapshot]]
+    # The counters are only trustworthy once the snapshot has flushed writes.
+    snapshot_at = next(i for i, c in enumerate(calls) if c[0] == "snapshot")
+    check_at = next(i for i, c in enumerate(calls) if "written@backup-old" in c)
+    assert snapshot_at < check_at
 
 
 @pytest.mark.asyncio
@@ -2617,9 +2687,6 @@ async def test_group_incremental_uses_prior_set_anchor(db_session, tmp_path, mon
             return ("", "", 0)
         if cmd and cmd[0] == "get":
             return ("123456", "", 0)
-        if cmd and cmd[0] == "diff":
-            # Report changes so the run is not skipped.
-            return ("M\tsome/file\n", "", 0)
         if cmd and cmd[0] == "list":
             if "-t" in cmd and "snapshot" in cmd:
                 return ("\n".join(sorted(snaps)), "", 0)
