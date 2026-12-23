@@ -21,6 +21,7 @@ from ..utils.commands import run_zpool
 from ..utils.exceptions import NAZManError
 from ..utils.telegram import send_telegram_message
 from ..utils.ugreen import fan_problem
+from ..utils.zfs_query import pool_scan
 
 logger = logging.getLogger(__name__)
 
@@ -212,9 +213,10 @@ class AlertManager:
                     f"Pool {name} is {state}",
                     severity="error",
                 )
-            errors = _scan_error_count(info.get("scan"))
+            scan = pool_scan(info)
+            errors = _scan_error_count(scan)
             if errors > 0:
-                function = (info.get("scan") or {}).get("function", "scan")
+                function = str(scan.get("function") or "scan").lower()
                 await self.notify(
                     f"pool:{name}:scan",
                     f"Pool {name} {function} finished with {errors} errors",

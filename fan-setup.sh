@@ -44,7 +44,7 @@ if [[ ! -f "$DEST/nazman/fan_service.py" ]]; then
     exit 1
 fi
 
-tool_ok() { echo "$TOOL_SHA256  $1" | sha256sum --check --status 2>/dev/null; }
+tool_ok() { echo "$TOOL_SHA256  $1" | sha256sum --check --status >/dev/null 2>&1; }
 
 if ! tool_ok "$TOOL"; then
     echo "Downloading ugreen-nas $VERSION..."

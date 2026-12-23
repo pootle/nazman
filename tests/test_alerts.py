@@ -176,9 +176,9 @@ async def test_check_pool_status_alerts_degraded_and_scan_errors():
     manager = AlertManager()
     manager.notify = AsyncMock(return_value=True)
     status_json = (
-        '{"pools": {"tank": {"state": "DEGRADED", "scan": '
-        '{"function": "scrub", "state": "finished", '
-        '"errors": {"read": 0, "write": 0, "checksum": 5}}}}}'
+        '{"pools": {"tank": {"state": "DEGRADED", "scan_stats": '
+        '{"function": "SCRUB", "state": "FINISHED", '
+        '"errors": "5"}}}}'
     )
     cfg = alert_settings()
     with patch("nazman.managers.alert_manager.get_settings", return_value=cfg), \
@@ -202,9 +202,9 @@ async def test_check_pool_status_online_is_silent():
     manager = AlertManager()
     manager.notify = AsyncMock()
     status_json = (
-        '{"pools": {"tank": {"state": "ONLINE", "scan": '
-        '{"function": "scrub", "state": "finished", '
-        '"errors": {"read": 0, "write": 0, "checksum": 0}}}}}'
+        '{"pools": {"tank": {"state": "ONLINE", "scan_stats": '
+        '{"function": "SCRUB", "state": "FINISHED", '
+        '"errors": "0"}}}}'
     )
     cfg = alert_settings()
     with patch("nazman.managers.alert_manager.get_settings", return_value=cfg), \

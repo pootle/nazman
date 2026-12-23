@@ -7,6 +7,7 @@ removes the duplicated parse loops that previously drifted apart.
 """
 
 import json
+import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .commands import run_command, run_zfs, run_zpool
@@ -209,3 +210,40 @@ def pool_vdev_bases(
                 if limit is not None and len(bases) >= limit:
                     return bases[:limit]
     return bases[:limit] if limit else bases
+
+
+def pool_scan(pool_info: Dict[str, Any]) -> Dict[str, Any]:
+    """The scrub/resilver block of one pool from ``zpool status -j``."""
+    return pool_info.get("scan_stats") or pool_info.get("scan") or {}
+
+
+def _int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+async def running_scans() -> List[Dict[str, Any]]:
+    """Scrubs and resilvers in progress; a paused scrub is not running."""
+    stdout, _, rc = await run_zpool("status", "-j", "-p", op="read", check=False)
+    if rc != 0:
+        return []
+    scans = []
+    for name, info in (json.loads(stdout).get("pools") or {}).items():
+        scan = pool_scan(info)
+        if str(scan.get("state", "")).upper() != "SCANNING" or _int(scan.get("scrub_pause")):
+            continue
+        total = _int(scan.get("to_examine")) - _int(scan.get("skipped"))
+        issued = _int(scan.get("issued"))
+        elapsed = time.time() - _int(scan.get("pass_start")) - _int(scan.get("scrub_spent_paused"))
+        speed = _int(scan.get("issued_bytes_per_scan")) / elapsed if elapsed > 0 else 0
+        scans.append({
+            "pool": name,
+            "function": str(scan.get("function") or "scan").lower(),
+            "progress_pct": round(min(100.0, 100 * issued / total), 1) if total > 0 else None,
+            "started_at": _int(scan.get("start_time")) or None,
+            "speed_bps": int(speed) or None,
+            "eta_seconds": int(max(0, total - issued) / speed) if speed > 0 and total > 0 else None,
+        })
+    return scans

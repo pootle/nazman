@@ -578,7 +578,7 @@ class ZfsManager:
                 "special_vdevs": special_vdevs,
                 "log_vdevs": log_vdevs,
                 "cache_vdevs": cache_vdevs,
-                "scan": pool_info.get("scan", {}),
+                "scan": zfs_query.pool_scan(pool_info),
                 "config": pool_info.get("config", {}),
                 "ashift": pool_ashift or None,
                 "sector_size_bytes": (1 << pool_ashift) if pool_ashift else None,

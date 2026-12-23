@@ -1,7 +1,8 @@
 """Aggregate long-running work into one view for the global activity indicator.
 
-Backups, system restores and scheduled tasks (scrubs, etc.) each track their
-own state in different places; this service composes them into a single list
+Backups, system restores and scheduled tasks each track their own state in
+different places, while ZFS alone knows about scrubs, resilvers and files
+arriving from a PC backup; this service composes them into a single list
 of currently-running tasks so any screen can show what the NAS is busy with.
 Cross-domain like the other services, so it reaches into the injected managers
 rather than duplicating their queries.
@@ -10,10 +11,20 @@ rather than duplicating their queries.
 from __future__ import annotations
 
 import logging
+import time
+from datetime import datetime, timezone
+from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from ..utils.dataset_writes import DatasetWriteWatcher
+from ..utils.zfs_query import running_scans
+
 logger = logging.getLogger(__name__)
+
+
+# Every open page polls the active tasks; ask ZFS less often than that.
+SCAN_CACHE_SECONDS = 30
 
 
 class TaskStatusService:
@@ -23,6 +34,9 @@ class TaskStatusService:
         self.system_restore = system_restore
         self.scheduler = scheduler
         self.disk_jobs = disk_jobs
+        self._writes = DatasetWriteWatcher()
+        self._scans: list[dict] = []
+        self._scans_at: Optional[float] = None
 
     async def active_tasks(self, db: Session) -> list[dict]:
         """Every currently-running long task, newest-first within each kind."""
@@ -30,6 +44,8 @@ class TaskStatusService:
         tasks.extend(await self._backups(db))
         tasks.extend(self._restores())
         tasks.extend(self._disk_jobs())
+        tasks.extend(await self._pool_scans())
+        tasks.extend(self._pc_backups(db))
         tasks.extend(await self._scheduled(db))
         return tasks
 
@@ -85,6 +101,56 @@ class TaskStatusService:
         except Exception:
             logger.warning("could not read disk jobs", exc_info=True)
             return []
+
+    async def _pool_scans(self) -> list[dict]:
+        """Scrubs and resilvers, which ZFS runs in the background."""
+        now = time.monotonic()
+        if self._scans_at is None or now - self._scans_at >= SCAN_CACHE_SECONDS:
+            try:
+                self._scans = await running_scans()
+            except Exception:
+                logger.warning("could not read pool scans", exc_info=True)
+                self._scans = []
+            self._scans_at = now
+        return [
+            {
+                "kind": s["function"],
+                "id": s["pool"],
+                "label": f"{s['function'].capitalize()} {s['pool']}",
+                "detail": None,
+                "progress_pct": s["progress_pct"],
+                "speed_bps": s["speed_bps"],
+                "eta_seconds": s["eta_seconds"],
+                "started_at": (
+                    datetime.fromtimestamp(s["started_at"], timezone.utc)
+                    if s["started_at"] else None
+                ),
+                "link": "/pools",
+            }
+            for s in self._scans
+        ]
+
+    def _pc_backups(self, db: Session) -> list[dict]:
+        from ..models.pc_backup import PcBackupEntry
+
+        try:
+            entries = db.query(PcBackupEntry).all()
+            active = self._writes.active(e.dataset for e in entries)
+        except Exception:
+            logger.warning("could not check PC backups", exc_info=True)
+            return []
+        return [
+            {
+                "kind": "pc-backup",
+                "id": e.id,
+                "label": e.name,
+                "detail": "receiving files",
+                "progress_pct": None,
+                "started_at": None,
+                "link": "/pc-backups",
+            }
+            for e in entries if e.dataset in active
+        ]
 
     async def _scheduled(self, db: Session) -> list[dict]:
         from ..models.scheduler import ScheduledTask, TaskHistory
