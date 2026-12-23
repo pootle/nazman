@@ -22,11 +22,12 @@ from ..utils.devices import (
 class DiskViewService:
     """Builds the enriched disk listings consumed by the disks API."""
 
-    def __init__(self, disk, zfs, zfs_backup, watch=None) -> None:
+    def __init__(self, disk, zfs, zfs_backup, watch=None, panel=None) -> None:
         self.disk = disk
         self.zfs = zfs
         self.zfs_backup = zfs_backup
         self.watch = watch
+        self.panel = panel
 
     def get_disk_or_404(self, db: Session, disk_id: int) -> Disk:
         return self.disk.get_disk(db, disk_id)
@@ -85,6 +86,7 @@ class DiskViewService:
             disk_usage = usage.get(disk.id, {})
             entry = get_device_entry(disk) or {}
             device_name = entry.get("device_name") or get_device_name(disk)
+            bay = self.panel.bay_of(device_name) if self.panel else None
             views.append({
                 "disk": disk,
                 "device_name": device_name,
@@ -97,6 +99,8 @@ class DiskViewService:
                 "backup_state": backup_state,
                 "zfs_errors": error_counts.get(disk.id),
                 "power": self.watch.power_for(device_name) if self.watch else None,
+                "bay": bay,
+                "finding": self.panel.finding(bay) if self.panel else False,
             })
         return views
 

@@ -151,6 +151,10 @@ class NasManAPI {
         return this.request('POST', `/api/disks/${diskId}/cancel-job`);
     }
 
+    async findDisk(diskId, on) {
+        return this.request('POST', `/api/disks/${diskId}/find`, { on });
+    }
+
     async resurrectDisk(diskId) {
         return this.request('POST', `/api/disks/${diskId}/resurrect`);
     }

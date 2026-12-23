@@ -18,13 +18,13 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..utils.dataset_writes import DatasetWriteWatcher
-from ..utils.zfs_query import running_scans
+from ..utils.zfs_query import read_pools, running_scans
 
 logger = logging.getLogger(__name__)
 
 
 # Every open page polls the active tasks; ask ZFS less often than that.
-SCAN_CACHE_SECONDS = 30
+POOL_CACHE_SECONDS = 30
 
 
 class TaskStatusService:
@@ -35,8 +35,8 @@ class TaskStatusService:
         self.scheduler = scheduler
         self.disk_jobs = disk_jobs
         self._writes = DatasetWriteWatcher()
-        self._scans: list[dict] = []
-        self._scans_at: Optional[float] = None
+        self._pools: dict = {}
+        self._pools_at: Optional[float] = None
 
     async def active_tasks(self, db: Session) -> list[dict]:
         """Every currently-running long task, newest-first within each kind."""
@@ -65,6 +65,7 @@ class TaskStatusService:
                     "kind": "backup",
                     "id": s.get("id"),
                     "label": (s.get("group_name") or "Backup") + " — needs you",
+                    "waiting": True,
                     "detail": prompt.get("message"),
                     "progress_pct": None,
                     "started_at": s.get("started_at"),
@@ -102,16 +103,20 @@ class TaskStatusService:
             logger.warning("could not read disk jobs", exc_info=True)
             return []
 
+    async def pools(self) -> dict:
+        """Recent ``zpool status`` data, shared with the front panel lights."""
+        now = time.monotonic()
+        if self._pools_at is None or now - self._pools_at >= POOL_CACHE_SECONDS:
+            try:
+                self._pools = await read_pools()
+            except Exception:
+                logger.warning("could not read pool status", exc_info=True)
+                self._pools = {}
+            self._pools_at = now
+        return self._pools
+
     async def _pool_scans(self) -> list[dict]:
         """Scrubs and resilvers, which ZFS runs in the background."""
-        now = time.monotonic()
-        if self._scans_at is None or now - self._scans_at >= SCAN_CACHE_SECONDS:
-            try:
-                self._scans = await running_scans()
-            except Exception:
-                logger.warning("could not read pool scans", exc_info=True)
-                self._scans = []
-            self._scans_at = now
         return [
             {
                 "kind": s["function"],
@@ -127,7 +132,7 @@ class TaskStatusService:
                 ),
                 "link": "/pools",
             }
-            for s in self._scans
+            for s in running_scans(await self.pools())
         ]
 
     def _pc_backups(self, db: Session) -> list[dict]:

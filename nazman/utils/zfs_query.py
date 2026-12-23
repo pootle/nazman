@@ -224,13 +224,16 @@ def _int(value: Any) -> int:
         return 0
 
 
-async def running_scans() -> List[Dict[str, Any]]:
-    """Scrubs and resilvers in progress; a paused scrub is not running."""
+async def read_pools() -> Dict[str, Any]:
+    """``zpool status`` of every imported pool, with exact numbers."""
     stdout, _, rc = await run_zpool("status", "-j", "-p", op="read", check=False)
-    if rc != 0:
-        return []
+    return (json.loads(stdout).get("pools") or {}) if rc == 0 else {}
+
+
+def running_scans(pools: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Scrubs and resilvers in progress; a paused scrub is not running."""
     scans = []
-    for name, info in (json.loads(stdout).get("pools") or {}).items():
+    for name, info in pools.items():
         scan = pool_scan(info)
         if str(scan.get("state", "")).upper() != "SCANNING" or _int(scan.get("scrub_pause")):
             continue

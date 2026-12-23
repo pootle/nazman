@@ -1,5 +1,5 @@
 #!/bin/bash
-# fan-setup.sh - Install case fan control for the UGREEN DXP4800 GT.
+# fan-setup.sh - Install case fan and front LED control for the UGREEN DXP4800 GT.
 #
 # Downloads the pinned ugreen-nas tool (MIT, no kernel module), checks it
 # against a fixed SHA-256, and installs the nazman-fan systemd service. Run by
@@ -29,7 +29,11 @@ if [[ "${1:-}" == "remove" ]]; then
     systemctl disable --now nazman-fan.service 2>/dev/null || true
     rm -f "$UNIT"
     systemctl daemon-reload
-    [[ -x "$TOOL" ]] && "$TOOL" fan restore
+    if [[ -x "$TOOL" ]]; then
+        "$TOOL" fan restore
+        "$TOOL" led-i2c set disk1,disk2,disk3,disk4 off || true
+        "$TOOL" led-i2c apply power 255 255 255 180 on || true
+    fi
     rm -f "$TOOL"
     echo "Fan control removed; both fans are on the controller's automatic setting."
     exit 0
@@ -59,7 +63,7 @@ fi
 
 cat > "$UNIT" << 'EOF'
 [Unit]
-Description=NAZMan case fan control (UGREEN DXP4800 GT)
+Description=NAZMan case fan and front LED control (UGREEN DXP4800 GT)
 StartLimitIntervalSec=0
 
 [Service]
@@ -68,6 +72,8 @@ WorkingDirectory=/opt/nazman
 ExecStart=/opt/nazman/venv/bin/python -m nazman.fan_service
 # However the service ends, leave the case fan at full speed.
 ExecStopPost=/usr/local/lib/nazman/ugreen-nas fan set case 100
+# Amber power light: nothing is watching the disks.
+ExecStopPost=-/usr/local/lib/nazman/ugreen-nas led-i2c apply power 255 100 0 180 on
 Restart=always
 RestartSec=5
 WatchdogSec=150

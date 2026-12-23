@@ -10,9 +10,12 @@ from ..managers.disk_manager import DiskManager
 from ..managers.disk_watch_manager import DiskWatchManager
 from ..models.disk import Disk
 from ..services.disk_view import DiskViewService
+from ..services.panel_status import PanelStatusService
+from ..utils.devices import get_device_name
 from ..utils.exceptions import ConflictError, DiskError, NotFoundError
 from ..wiring import (
     get_disk_job_manager, get_disk_manager, get_disk_view_service, get_disk_watch,
+    get_panel_status_service,
 )
 
 router = APIRouter(prefix="/api/disks", tags=["disks"], dependencies=[Depends(get_current_user)])
@@ -43,6 +46,8 @@ class DiskResponse(BaseModel):
     last_test_result: Optional[str] = None
     lifecycle_used: Optional[int] = None
     job: Optional[dict] = None
+    bay: Optional[int] = None
+    finding: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -74,6 +79,8 @@ class DiskResponse(BaseModel):
             last_test_result=disk.last_test_result,
             lifecycle_used=disk.lifecycle_used,
             job=view.get("job"),
+            bay=view.get("bay"),
+            finding=view.get("finding", False),
         )
 
     @classmethod
@@ -405,6 +412,24 @@ async def cancel_disk_job(
         return disk_jobs.cancel(disk_id)
     except NotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+class FindDiskRequest(BaseModel):
+    on: bool = True
+
+
+@router.post("/{disk_id}/find")
+async def find_disk(
+    disk_id: int,
+    request: FindDiskRequest,
+    db: Session = Depends(get_db),
+    disk_view: DiskViewService = Depends(get_disk_view_service),
+    panel: PanelStatusService = Depends(get_panel_status_service),
+):
+    """Blink the disk's bay light so it can be picked out."""
+    disk = disk_view.get_disk_or_404(db, disk_id)
+    bay = await panel.find(get_device_name(disk), request.on)
+    return {"bay": bay, "finding": request.on}
 
 
 @router.post("/{disk_id}/resurrect")

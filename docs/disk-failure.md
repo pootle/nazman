@@ -20,6 +20,22 @@ failing disk is replaced; a stripe takes the whole pool down with one disk.
 > responds, back the data up now (see [Set Up NAS Backups](backup)) *before* the
 > disk goes read-only.
 
+## Front lights (UGREEN DXP4800 GT)
+
+With fan control installed, the front lights show the same problems. A bay
+light is off unless that disk needs attention.
+
+| Light | Meaning |
+|---|---|
+| Power: dim white | All healthy |
+| Power: pulsing blue | A backup, scrub or other long task is running |
+| Power: pulsing amber | A backup is waiting for you |
+| Power: steady amber | A warning, or NAZMan or fan control has stopped |
+| Power: steady red | A pool or disk has failed |
+| Bay: amber | That disk is hot, unreadable, has errors or is failing SMART |
+| Bay: red | ZFS has lost or faulted that disk |
+| Bay: blinking white | You pressed **Find** for it on the **Disks** page |
+
 ## Step 1 — Identify the failing disk
 
 Open the **Pools** page, click **Details** on the pool, and read the device

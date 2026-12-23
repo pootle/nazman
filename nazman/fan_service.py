@@ -6,6 +6,9 @@ SATA bays; the CPU fan stays on the controller's automatic curve.  Anything
 that cannot be read means full speed, and the unit's ExecStopPost sets full
 speed however this process ends.
 
+It also drives the front LEDs (``utils/front_panel.py``), in a separate task
+that cannot hold up the fan.
+
 The latest state is written to ``ugreen.FAN_STATE_PATH`` for the web app to alert on.
 """
 
@@ -21,7 +24,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .config import Settings, get_settings
-from .utils import ugreen
+from .utils import front_panel, ugreen
 from .utils.command_log import command_log
 from .utils.commands import run_command
 
@@ -227,6 +230,8 @@ async def run() -> None:
     sd_notify("READY=1")
     fault_since: Optional[float] = None
     last_logged: Tuple = ()
+    state: Optional[dict] = None
+    panel = asyncio.create_task(front_panel.run_panel(lambda: state))
     while not stop.is_set():
         state = await controller.step()
         fault_since = (fault_since or time.time()) if state["faults"] else None
@@ -242,6 +247,8 @@ async def run() -> None:
             await asyncio.wait_for(stop.wait(), POLL_SECONDS)
         except asyncio.TimeoutError:
             pass
+    panel.cancel()
+    await asyncio.gather(panel, return_exceptions=True)
 
 
 def main() -> None:

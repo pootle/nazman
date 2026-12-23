@@ -30,6 +30,7 @@ from .services.backup_group_service import BackupGroupService
 from .services.pc_backup_service import PcBackupService
 from .services.destruction import DestructionService
 from .services.disk_view import DiskViewService
+from .services.panel_status import PanelStatusService
 from .services.system_restore import SystemRestoreService
 from .services.task_status import TaskStatusService
 from .utils.exceptions import NAZManError
@@ -58,6 +59,7 @@ class Container:
     backup_groups: BackupGroupService
     pc_backups: PcBackupService
     task_status: TaskStatusService
+    panel: PanelStatusService
 
 
 def build_container() -> Container:
@@ -78,7 +80,6 @@ def build_container() -> Container:
 
     destruction = DestructionService(zfs=zfs, nfs=nfs, smb=smb)
     watch = DiskWatchManager()
-    disk_view = DiskViewService(disk=disk, zfs=zfs, zfs_backup=zfs_backup, watch=watch)
     disk_jobs = DiskJobManager(disk=disk)
     system_restore = SystemRestoreService(
         disk=disk, zfs=zfs, zfs_backup=zfs_backup, backup=backup, scheduler=scheduler,
@@ -90,6 +91,10 @@ def build_container() -> Container:
     task_status = TaskStatusService(
         backup_groups=backup_groups, system_restore=system_restore, scheduler=scheduler,
         disk_jobs=disk_jobs,
+    )
+    panel = PanelStatusService(task_status=task_status)
+    disk_view = DiskViewService(
+        disk=disk, zfs=zfs, zfs_backup=zfs_backup, watch=watch, panel=panel,
     )
 
     _register_backup_jobs(scheduler, backup_groups)
@@ -114,6 +119,7 @@ def build_container() -> Container:
         backup_groups=backup_groups,
         pc_backups=pc_backups,
         task_status=task_status,
+        panel=panel,
     )
 
 
@@ -226,3 +232,7 @@ def get_pc_backup_service() -> PcBackupService:
 
 def get_task_status_service() -> TaskStatusService:
     return get_container().task_status
+
+
+def get_panel_status_service() -> PanelStatusService:
+    return get_container().panel

@@ -311,6 +311,10 @@ function actionButtons(disk) {
     }
     out += `<button class="btn btn-sm btn-secondary" onclick="openDiskDetails(${disk.id})">
         <i class="fas fa-info-circle"></i> Details</button> `;
+    if (present && disk.bay) {
+        out += `<button class="btn btn-sm ${disk.finding ? 'btn-primary' : 'btn-secondary'}" onclick="toggleFindDisk(${disk.id})" title="Blink the light of bay ${disk.bay} for 5 minutes">
+            <i class="fas fa-lightbulb"></i> ${disk.finding ? 'Stop' : 'Find'}</button> `;
+    }
     if (isDead) {
         out += `<button class="btn btn-sm btn-primary" onclick="resurrectDisk(${disk.id})">Resurrect</button>`;
     } else if (!isRemoved && present) {
@@ -320,6 +324,19 @@ function actionButtons(disk) {
         out += `<button class="btn btn-sm btn-secondary" onclick="dropDisk(${disk.id})">Drop</button>`;
     }
     return out;
+}
+
+async function toggleFindDisk(diskId) {
+    const disk = disks.find(d => d.id === diskId);
+    if (!disk) return;
+    try {
+        const result = await api.findDisk(diskId, !disk.finding);
+        disk.finding = result.finding;
+        renderDisks();
+        if (result.finding) showAlert(`Bay ${result.bay} is blinking (counting from the left)`, 'success');
+    } catch (e) {
+        showAlert('Could not change the bay light: ' + e.message, 'error');
+    }
 }
 
 function diskIsBusy(disk) {

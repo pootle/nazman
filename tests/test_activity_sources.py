@@ -7,7 +7,7 @@ from nazman.models.pc_backup import PcBackupEntry
 from nazman.services.task_status import TaskStatusService
 from nazman.utils import dataset_writes
 from nazman.utils.dataset_writes import DatasetWriteWatcher
-from nazman.utils.zfs_query import running_scans
+from nazman.utils.zfs_query import read_pools, running_scans
 
 NOW = 1_798_000_000
 
@@ -26,7 +26,7 @@ async def scans_for(**overrides):
     out = json.dumps({"pools": {"main": {"state": "ONLINE", "scan_stats": scan(**overrides)}}})
     with patch("nazman.utils.zfs_query.run_zpool", AsyncMock(return_value=(out, "", 0))), \
          patch("nazman.utils.zfs_query.time.time", return_value=NOW):
-        return await running_scans()
+        return running_scans(await read_pools())
 
 
 async def test_running_scrub_progress():
@@ -54,15 +54,13 @@ def service():
 
 
 async def test_resilver_is_an_active_task_and_zfs_is_not_asked_every_poll(db_session):
-    running = AsyncMock(return_value=[{
-        "pool": "main", "function": "resilver", "progress_pct": 12.5,
-        "started_at": NOW, "speed_bps": 9, "eta_seconds": 60}])
+    pools = AsyncMock(return_value={"main": {"scan_stats": scan(function="RESILVER")}})
     svc = service()
-    with patch("nazman.services.task_status.running_scans", running):
+    with patch("nazman.services.task_status.read_pools", pools):
         [task] = await svc.active_tasks(db_session)
         await svc.active_tasks(db_session)
     assert task["label"] == "Resilver main" and task["link"] == "/pools"
-    assert running.await_count == 1
+    assert pools.await_count == 1
 
 
 def write_kstat(root, name, writes, unlinks=0):
@@ -112,6 +110,6 @@ async def test_pc_backup_is_an_active_task(db_session):
     db_session.commit()
     svc = service()
     svc._writes = MagicMock(active=MagicMock(return_value={"main/pc"}))
-    with patch("nazman.services.task_status.running_scans", AsyncMock(return_value=[])):
+    with patch("nazman.services.task_status.read_pools", AsyncMock(return_value={})):
         [task] = await svc.active_tasks(db_session)
     assert (task["kind"], task["label"], task["link"]) == ("pc-backup", "Laptop", "/pc-backups")

@@ -36,6 +36,7 @@ nazman/services/destruction.py
 nazman/services/disk_view.py
 nazman/services/system_restore.py
 nazman/services/task_status.py
+nazman/services/panel_status.py
 
 nazman/utils/__init__.py
 nazman/utils/sizes.py
@@ -58,6 +59,7 @@ nazman/utils/paths.py
 nazman/utils/bulkio.py
 nazman/utils/telegram.py
 nazman/utils/ugreen.py
+nazman/utils/front_panel.py
 nazman/api/__init__.py
 nazman/api/auth.py
 nazman/api/disks.py
