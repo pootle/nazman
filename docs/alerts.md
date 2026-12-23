@@ -59,6 +59,12 @@ bot.
 - A pool crosses the configured usage threshold (default 90%). Each further
   5% step re-alerts.
 
+**Fan control** (UGREEN DXP4800 GT only)
+
+- The fan service stops, or for over a minute cannot read a bay disk's
+  temperature or control the case fan. The case fan is set to full speed when
+  this happens.
+
 **Scheduled tasks**
 
 - Any scheduled task (scrub, snapshot, health check) fails.

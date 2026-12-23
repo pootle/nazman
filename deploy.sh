@@ -123,6 +123,8 @@ if [[ "$changed_any" -eq 1 ]]; then
 
     echo "Restarting ${SERVICE_NAME} service..."
     systemctl restart "nazman.service"
+    # Its ExecStopPost runs the case fan at full speed for the few seconds between.
+    systemctl try-restart nazman-fan.service 2>/dev/null || true
     echo "Done."
 else
     echo "No changes applied; service left running."

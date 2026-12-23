@@ -20,6 +20,7 @@ from ..config import get_settings
 from ..utils.commands import run_zpool
 from ..utils.exceptions import NAZManError
 from ..utils.telegram import send_telegram_message
+from ..utils.ugreen import fan_problem
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +170,7 @@ class AlertManager:
     # ── Background poll loop ────────────────────────────────────────────
 
     async def _check(self) -> None:
-        """One poll: alert on pool state, scan errors, and capacity overflow."""
+        """One poll: alert on pool state, scan errors, capacity and fan control."""
         settings = get_settings()
         if not settings.alerts_enabled:
             return
@@ -181,6 +182,17 @@ class AlertManager:
             await self._check_pool_capacity(settings.alert_pool_usage_threshold)
         except Exception:
             logger.exception("Pool alert poll failed")
+        await self._check_fan()
+
+    async def _check_fan(self) -> None:
+        problem = fan_problem()
+        if problem:
+            await self.notify(
+                "fan:problem",
+                f"Fan control problem: {problem}. The case fan should be at full speed; "
+                "check that you can hear it.",
+                severity="error",
+            )
 
     async def _check_pool_status(self) -> None:
         """Alert on non-ONLINE pool state and scrub/resilver errors."""

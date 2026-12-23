@@ -78,6 +78,10 @@ class CommandLogger:
     def close(self) -> None:
         self._store.close()
 
+    def disable(self) -> None:
+        """Stop recording in this process (the fan service logs to the journal)."""
+        self._store.disable()
+
 
 # Singleton instance.
 command_log = CommandLogger()

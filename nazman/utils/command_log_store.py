@@ -96,6 +96,10 @@ class CommandLogStore:
                     pass
                 self._conn = None
 
+    def disable(self) -> None:
+        self.close()
+        self._unavailable = True
+
     def _ensure_conn(self) -> None:
         if self._conn is None and not self._unavailable:
             self.connect()

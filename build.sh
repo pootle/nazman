@@ -265,6 +265,10 @@ systemctl enable "nazman.service"
 # service that is already running.
 systemctl restart "nazman.service"
 
+if [[ "$(cat /sys/class/dmi/id/product_name 2>/dev/null)" == "DXP4800 GT" ]]; then
+    bash "$SCRIPT_DIR/fan-setup.sh" || echo "WARNING: fan control was not set up; the fans stay on their BIOS setting." >&2
+fi
+
 echo "Opening firewall port 8080..."
 ufw allow 8080/tcp >/dev/null 2>&1 || true
 
