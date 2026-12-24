@@ -52,7 +52,7 @@
             <div class="form-group">
                 <label for="pc-platform">Platform:</label>
                 <select id="pc-platform">
-                    <option value="linux">Linux — NFS export + rsync script (.sh)</option>
+                    <option value="linux">Linux — rsync over SSH (.sh)</option>
                     <option value="windows">Windows 11 — SMB share + robocopy script (.ps1)</option>
                 </select>
                 <p class="text-muted" id="pc-platform-hint"></p>
@@ -159,7 +159,7 @@ let pcEntries = [];
 let pcDeleteId = null;
 
 const PC_PLATFORM_HINTS = {
-    linux: 'Provisions an NFS export for this user/PC. The server needs the NFS server installed.',
+    linux: 'Encrypted, with its own key that only reaches this PC\'s backups. The key is set up when the script first runs.',
     windows: 'Provisions an SMB share and a dedicated Samba account. The server needs Samba installed (see the Share Data page).',
 };
 
@@ -189,7 +189,13 @@ async function loadPcBackups() {
 
 function entryStatusBadge(entry) {
     if (!entry.last_seen_at) {
-        return '<span class="status status-warning">Never backed up</span>';
+        return `<span class="status status-warning">${entry.connected ? 'Never backed up' : 'Not set up on the PC yet'}</span>`;
+    }
+    if (entry.days_overdue != null) {
+        return `<span class="status status-warning" title="${escapeHtml(entry.last_error || '')}">No backup for ${entry.days_overdue} days</span>`;
+    }
+    if (entry.last_status === 'partial') {
+        return `<span class="status status-warning" title="${escapeHtml(entry.last_error || '')}">${formatDate(entry.last_seen_at)} (warnings)</span>`;
     }
     if (entry.last_status === 'error') {
         const title = entry.last_error ? ` title="${escapeHtml(entry.last_error)}"` : '';
@@ -378,7 +384,7 @@ function showDeleteModal(id) {
     pcDeleteId = id;
     const shareNote = entry.platform === 'windows'
         ? 'The SMB share and its Samba account are removed.'
-        : 'The NFS export is removed.';
+        : 'The PC can no longer connect.';
     document.getElementById('pc-delete-text').textContent =
         `Delete "${entry.name}" (${entry.dataset})? ${shareNote} ` +
         `The dataset and its backups are kept unless you choose the destructive option.`;

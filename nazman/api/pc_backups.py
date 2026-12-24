@@ -131,6 +131,24 @@ async def download_script(
     )
 
 
+class RegisterKeyRequest(BaseModel):
+    token: str = ""
+    public_key: str = ""
+
+
+@heartbeat_router.post("/register-key", response_class=PlainTextResponse)
+async def register_key(
+    body: RegisterKeyRequest,
+    db: Session = Depends(get_db),
+    service: PcBackupService = Depends(get_pc_backup_service),
+):
+    """Accept a Linux PC's SSH key; answers with this server's host keys."""
+    entry = service.entry_by_token(db, body.token)
+    if entry is None:
+        raise HTTPException(status_code=401, detail="Invalid or missing backup token")
+    return "\n".join(await service.register_key(db, entry, body.public_key)) + "\n"
+
+
 @heartbeat_router.post("/heartbeat")
 async def heartbeat(
     body: HeartbeatReport,

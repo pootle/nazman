@@ -1,125 +1,105 @@
 # Back Up Your PC (Ubuntu)
 
 This guide is for the person whose PC is being backed up. You do **not** need to
-log in to the server (NAZMan) — your administrator gives you a small script, and
-you run it on your machine. It copies your files over the network to a private
-backup folder on the server, and it can do so automatically on a schedule.
+log in to the server (NAZMan). Your administrator gives you a small script; you
+run it once, choose your folders, and after that it backs up by itself.
 
 > **Info:** Backing up a **Windows 11** PC instead? Use the Windows guide:
-> [`/pc-backup-guide-windows`](/pc-backup-guide-windows). Everything after
-> "save the script" is otherwise the same.
+> [`/pc-backup-guide-windows`](/pc-backup-guide-windows).
 
-> **Info:** Your backup is private to you. Each person and each machine has their
-> own backup folder on the server.
+> **Info:** Your files travel over an encrypted connection to a folder that only
+> this PC can reach. The server's administrator can also read it.
 
-## What you need
+## Step 1: run the script
 
-- **Ubuntu** (or another Linux). The script uses `rsync` and the NFS client.
-- Your backup script (e.g. `nazman-backup-alice-laptop.sh`), from your
-  administrator.
-- Network access to the server.
-
-## Step 1 — install the NFS client
-
-Ubuntu ships `rsync` already, but usually not the NFS client. Open a terminal and:
+You need the script (e.g. `nazman-backup-alice-laptop.sh`) and to be on the same
+network as the server. Open a terminal and run it:
 
 ```bash
-sudo apt install -y nfs-common
+bash ~/Downloads/nazman-backup-alice-laptop.sh
 ```
 
-If the script ever complains it is missing something, it will tell you the exact
-command to run.
+If anything is missing, it tells you the exact command to install it. Do not use
+`sudo` for the script itself.
 
-## Step 2 — save the script
+> **Warning:** Treat the script like a password. Once setup has finished you can
+> delete the downloaded copy.
 
-Save your backup script somewhere you will remember, for example your home folder:
+## Step 2: choose what to back up
+
+A window lists the folders in your home folder with their sizes. Tick the ones
+you want, or tick `~` for everything in your home folder. **Refresh** measures the
+folders again, for example after some tidying up; it goes back to your last saved
+ticks. You can then add folders from elsewhere, such as a second disk. Caches and
+the trash are skipped.
+
+Folders marked **[mounted]** are on another disk or a network share. They are
+never included unless you tick them, even when they sit inside a folder you
+ticked.
+
+The first backup then starts. It copies everything, so it can take a while;
+later ones only copy what changed.
+
+## After that
+
+Nothing to do. While you are logged in, the PC checks once an hour and backs up
+if the last backup is about a day old and the server can be reached. If the PC
+was off or away from home, it catches up when it is back.
+
+If a backup fails you get a notification, at most about once a day.
+
+### Change your folders
+
+Open **NAZMan Backup** from your applications, or run:
 
 ```bash
-mv ~/Downloads/nazman-backup-alice-laptop.sh ~/nazman-backup.sh
-chmod +x ~/nazman-backup.sh
+~/.local/bin/nazman-backup --choose
 ```
 
-The script already knows the server, the backup folder and your secret token, so
-there is usually nothing to edit.
+Changes apply from the next backup. Folders you untick stay on the server as
+they were.
 
-## Step 3 — choose what to back up (optional)
+### Back up now
 
-By default the script backs up your home folder, skipping obvious junk (trash,
-caches, thumbnails). To change what is backed up, open the settings file — it is
-created the first time you run the script:
+Right-click **NAZMan Backup** in your applications and pick **Back up now**, or:
 
 ```bash
-nano ~/.config/nazman-backup.conf
+~/.local/bin/nazman-backup
 ```
 
-| Setting | Meaning |
+### Check on your backups
+
+```bash
+~/.local/bin/nazman-backup --status
+```
+
+## Get files back
+
+To copy your whole latest backup into a new folder:
+
+```bash
+~/.local/bin/nazman-backup --restore ~/restored
+```
+
+It only writes to an empty folder, so it never overwrites your files. For an
+older version of a file, ask your administrator: the server keeps a restore
+point from each backup.
+
+## Settings
+
+These are in `~/.config/nazman-backup/`:
+
+| File | What it holds |
 |---|---|
-| `SOURCES` | Folders to back up, e.g. `SOURCES=("$HOME/Documents" "$HOME/Pictures")`. Each one appears in your backup under its own name. |
-| `EXCLUDES` | Folder names to skip, at any depth, e.g. `("Trash" ".cache" ".thumbnails")`. |
-| `MIRROR` | `1` = also remove from the backup any file you delete here. Use with care. |
-| `TIMER_TIME` | Time of day (24h) for the automatic daily backup, e.g. `"02:30"`. |
-
-If you are unsure, leave the defaults. Changes apply to every run, manual and
-automatic.
-
-## Step 4 — run your first backup
-
-```bash
-~/nazman-backup.sh
-```
-
-The first run copies everything, so it can take a while depending on how much
-data you have. Progress is shown as it goes. When it finishes it prints a summary
-and reports back to the server that the backup succeeded.
-
-> **Tip:** Your first backup creates the restore points. After that, each run only
-> copies what changed, so later runs are quick.
-
-## Step 5 — make it automatic (recommended)
-
-To back up on a schedule without thinking about it:
-
-```bash
-~/nazman-backup.sh --install-timer
-```
-
-This sets up a timer that runs your backup daily at the time in your settings
-file, even when you are not logged in, and catches up if a run was missed (for
-example while the laptop was asleep or switched off).
-
-> **Info:** For the timer to work unattended, the backup share must mount at
-> boot. If a mount is missing, the script prints the exact line to add to
-> `/etc/fstab` — adding it once makes everything automatic.
-
-## Check on your backups
-
-To see when you last backed up and what happened:
-
-```bash
-~/nazman-backup.sh --status
-```
-
-Your administrator can also see your last backup time and size on the server.
-
-## Recover a file or folder
-
-If you need to get a file or folder back — for example you deleted it, or want
-the version from a few weeks ago — **contact your administrator**. They can
-recover it from your backup snapshots to a safe location without touching the
-files you have now.
-
-> **Info:** A self-service "recover to a date" screen is planned for a future
-> update. Until then, your administrator recovers files for you.
+| `folders` | The chosen folders, one per line. |
+| `excludes` | Names and patterns to skip, one per line. |
+| `settings` | `MIRROR=1` also removes files from the current backup when you delete them here (restore points keep them). `EVERY_HOURS` sets how often to back up. |
 
 ## Troubleshooting
 
 | Problem | What to do |
 |---|---|
-| `mount.nfs: command not found` | Run `sudo apt install -y nfs-common` (Step 1). |
 | The script cannot reach the server | Check you are on the same network as the server, and that the server is on. |
-| `Permission denied` | Tell your administrator — your backup folder or share may need re-creating. |
-| The timer does not seem to run | Run `~/nazman-backup.sh --status`. If needed, run `--install-timer` again. |
-| Backup is slow | The first run copies everything. Later runs only copy changes, so they are much faster. |
-
-If you are still stuck, ask your administrator — they can see your backup status
-and the script's log on the server.
+| `Permission denied` or `Host key verification failed` | Run the script from your administrator again: it sets up the connection afresh and keeps your folders. |
+| "Some files could not be copied" | Usually files you are not allowed to read. Everything else was backed up. |
+| Stop backing up this PC | Run `~/.local/bin/nazman-backup --uninstall`. Your backup stays on the server. |

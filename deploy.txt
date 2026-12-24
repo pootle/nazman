@@ -32,6 +32,7 @@ nazman/managers/disk_watch_manager.py
 nazman/services/__init__.py
 nazman/services/backup_group_service.py
 nazman/services/pc_backup_service.py
+nazman/services/pc_backup_linux.py
 nazman/services/destruction.py
 nazman/services/disk_view.py
 nazman/services/system_restore.py
@@ -54,6 +55,7 @@ nazman/utils/zfs_query.py
 nazman/utils/dataset_writes.py
 nazman/utils/backup_manifest.py
 nazman/utils/provisioning.py
+nazman/utils/pc_ssh.py
 nazman/utils/temperature.py
 nazman/utils/paths.py
 nazman/utils/bulkio.py

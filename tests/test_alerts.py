@@ -237,6 +237,33 @@ async def test_check_capacity_alerts_over_threshold_only():
 
 
 @pytest.mark.asyncio
+async def test_overdue_pc_backup_alerts_once_a_day_until_it_works(client, db_session):
+    from datetime import datetime, timedelta
+    from nazman.managers.alert_manager import AlertManager
+    from nazman.models.pc_backup import PcBackupEntry
+
+    entry = PcBackupEntry(
+        name="alice-laptop", username="alice", pc_label="laptop", dataset="t/a/l",
+        parent_dataset="t", token="tok", created_at=datetime.utcnow() - timedelta(days=9),
+    )
+    db_session.add(entry)
+    db_session.commit()
+    manager = AlertManager()
+    manager.notify = AsyncMock(return_value=True)
+
+    await manager._check_pc_backups(7)
+    await manager._check_pc_backups(7)
+    manager.notify.assert_awaited_once()
+    assert "never completed" in manager.notify.call_args.args[1]
+
+    entry.last_success_at = datetime.utcnow()
+    db_session.commit()
+    await manager._check_pc_backups(7)
+    manager.notify.assert_awaited_once()
+    assert manager._overdue_sent == {}
+
+
+@pytest.mark.asyncio
 async def test_check_noop_when_disabled():
     from nazman.managers.alert_manager import AlertManager
 

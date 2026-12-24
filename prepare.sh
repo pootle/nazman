@@ -104,6 +104,8 @@ apt-get install -y \
     parted \
     gdisk \
     smartmontools \
+    rsync \
+    openssh-server \
     nvme-cli \
     sqlite3 \
     git \

@@ -46,6 +46,7 @@ class AlertManager:
 
     def __init__(self) -> None:
         self._last_sent: Dict[str, float] = {}
+        self._overdue_sent: Dict[int, int] = {}
         self._task: Optional[asyncio.Task] = None
         self._started = False
 
@@ -184,6 +185,33 @@ class AlertManager:
         except Exception:
             logger.exception("Pool alert poll failed")
         await self._check_fan()
+        try:
+            await self._check_pc_backups(settings.pc_backup_overdue_days)
+        except Exception:
+            logger.exception("PC backup alert poll failed")
+
+    async def _check_pc_backups(self, limit: int) -> None:
+        """Say once a day which PCs have gone too long without a good backup."""
+        from ..database import get_db_context
+        from ..models.pc_backup import PcBackupEntry
+
+        with get_db_context() as db:
+            overdue = {
+                e.id: (e.name, days, e.last_good_at is None)
+                for e in db.query(PcBackupEntry).all()
+                if (days := e.days_overdue(limit)) is not None
+            }
+        for entry_id in set(self._overdue_sent) - set(overdue):
+            del self._overdue_sent[entry_id]
+        for entry_id, (name, days, never) in overdue.items():
+            if self._overdue_sent.get(entry_id) == days:
+                continue
+            message = (
+                f"PC backup '{name}' has never completed, {days} days after it was set up"
+                if never else f"PC backup '{name}' has not completed for {days} days"
+            )
+            if await self.notify(f"pc-backup:{entry_id}:overdue", message, severity="warning"):
+                self._overdue_sent[entry_id] = days
 
     async def _check_fan(self) -> None:
         problem = fan_problem()

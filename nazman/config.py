@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     alert_pool_usage_threshold: int = 90
     alert_cooldown_minutes: int = 60
     alerts_poll_interval: int = 60
+    pc_backup_overdue_days: int = 7  # warn when a PC has had no good backup for this long; 0 disables
 
     # Metrics logging (per-pool disk + system metrics to disk)
     metrics_log_enabled: bool = False

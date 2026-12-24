@@ -1,5 +1,8 @@
+import json
+import os
 import shutil
 import subprocess
+from datetime import datetime, timedelta
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -7,12 +10,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from nazman.models.backup_zfs import BackupGroup, BackupGroupDataset
 from nazman.models.pc_backup import PcBackupEntry
 from nazman.services.pc_backup_service import PcBackupService
-from nazman.utils.exceptions import NfsError, NotFoundError, SmbError, ValidationError
+from nazman.utils import pc_ssh
+from nazman.utils.exceptions import NAZManError, NotFoundError, SmbError, ValidationError
 from nazman.wiring import get_pc_backup_service
 
 from tests.conftest import override_manager
 
+PC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "B" * 43
+
 RUN_ZFS = "nazman.services.pc_backup_service.run_zfs"
+
+
+@pytest.fixture(autouse=True)
+def _ssh_server_present(monkeypatch):
+    monkeypatch.setattr(pc_ssh, "require_server", lambda: None)
 
 
 def _service(zfs=None, nfs=None, snapshot=None, smb=None):
@@ -72,10 +83,8 @@ async def test_create_entry_provisions_parent_child_and_export(db_session):
     assert user_call.args[1:3] == ("userbackups/alice", "tank")
     assert child_call.args[1:3] == ("userbackups/alice/laptop", "tank")
 
-    nfs.set_export.assert_awaited_once()
-    export_args = nfs.set_export.await_args
-    assert export_args.args[1] == "tank/userbackups/alice/laptop"
-    assert export_args.kwargs["client_spec"] == "*"
+    # Linux PCs connect over SSH, so nothing is exported to the network.
+    nfs.set_export.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -94,7 +103,6 @@ async def test_create_entry_reuses_existing_datasets(db_session):
     )
 
     zfs.create_dataset.assert_not_awaited()
-    nfs.set_export.assert_awaited_once()
     assert entry.dataset == "tank/userbackups/alice/desktop"
 
 
@@ -155,30 +163,15 @@ async def test_create_entry_rejects_invalid_component(db_session):
 
 
 @pytest.mark.asyncio
-async def test_create_entry_cleans_up_child_when_export_fails(db_session):
+async def test_create_entry_linux_needs_ssh_and_rsync(db_session, monkeypatch):
+    monkeypatch.setattr(pc_ssh, "require_server", MagicMock(side_effect=NAZManError("needs rsync")))
     zfs = AsyncMock()
-    # Parent exists; the child does not, so a child gets created first.
-    zfs.dataset_exists = AsyncMock(
-        side_effect=lambda name: name == "tank/userbackups"
-    )
-    nfs = AsyncMock()
-    nfs.set_export = AsyncMock(side_effect=NfsError("nfs server missing"))
-    service = _service(zfs=zfs, nfs=nfs)
-
-    with patch(RUN_ZFS, new_callable=AsyncMock) as run_zfs:
-        with pytest.raises(NfsError):
-            await service.create_entry(
-                db_session,
-                name="alice-laptop",
-                username="alice",
-                pc_label="laptop",
-                parent_dataset="tank/userbackups",
-            )
-
-    destroys = [c for c in run_zfs.await_args_list if c.args[0] == "destroy"]
-    assert len(destroys) == 1
-    assert destroys[0].args[1:3] == ("-R", "tank/userbackups/alice/laptop")
-    assert db_session.query(PcBackupEntry).count() == 0
+    with pytest.raises(NAZManError, match="needs rsync"):
+        await _service(zfs=zfs).create_entry(
+            db_session, name="alice-laptop", username="alice", pc_label="laptop",
+            parent_dataset="tank/userbackups",
+        )
+    zfs.create_dataset.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -567,10 +560,10 @@ def test_render_script_substitutes_all_placeholders(db_session):
     )
 
     assert "@@" not in script
-    assert "tank/userbackups/alice/laptop" in script
     assert entry.token in script
     assert "10.0.0.5" in script
-    assert "/api/pc-backups/heartbeat" in script
+    assert "post heartbeat" in script
+    assert f"SSH_USER={pc_ssh.SSH_USER}" in script
     assert "alice-laptop" in script
 
 
@@ -908,6 +901,240 @@ async def test_api_heartbeat_valid_token_records(client):
     assert kwargs["status"] == "success"
     assert kwargs["bytes_transferred"] == 42
     assert kwargs["changed_bytes"] == 7
+
+
+# ── Linux: SSH access ────────────────────────────────────────────────────
+
+
+def test_public_key_is_reduced_to_type_and_key():
+    assert pc_ssh.parse_public_key(PC_KEY + " alice@laptop\n") == PC_KEY
+
+
+@pytest.mark.parametrize("bad", [
+    "", "ssh-rsa AAAA", "ssh-ed25519 short",
+    'command="sh" ' + PC_KEY,
+    PC_KEY + "\n" + PC_KEY,
+])
+def test_other_public_keys_are_refused(bad):
+    with pytest.raises(ValidationError):
+        pc_ssh.parse_public_key(bad)
+
+
+def test_key_line_is_limited_to_the_folder():
+    line = pc_ssh.authorized_line(7, "/main/my backups/al", PC_KEY)
+    assert line == (
+        "restrict,command=\"/usr/bin/rrsync -munge -no-lock '/main/my backups/al'\" "
+        f"{PC_KEY} nazman-pc-7"
+    )
+
+
+@pytest.fixture
+def ssh_home(tmp_path, monkeypatch):
+    write = pc_ssh.write_authorized_keys
+    monkeypatch.setattr(pc_ssh, "write_authorized_keys", lambda rows: write(rows, str(tmp_path)))
+    monkeypatch.setattr(pc_ssh, "ensure_account", AsyncMock())
+    monkeypatch.setattr(pc_ssh, "prepare_folder", AsyncMock())
+    monkeypatch.setattr(pc_ssh, "host_keys", lambda: ["ssh-ed25519 HOST"])
+    monkeypatch.setattr(
+        "nazman.services.pc_backup_service.dataset_mountpoint",
+        AsyncMock(side_effect=lambda dataset: f"/{dataset}"),
+    )
+    return tmp_path / ".ssh" / "authorized_keys"
+
+
+async def test_register_key_opens_access_and_drops_the_old_export(db_session, ssh_home):
+    nfs = AsyncMock()
+    entry = _entry(db_session)
+
+    assert await _service(nfs=nfs).register_key(db_session, entry, PC_KEY) == ["ssh-ed25519 HOST"]
+
+    assert entry.ssh_public_key == PC_KEY
+    assert ssh_home.read_text().count(PC_KEY) == 1
+    assert "/tank/userbackups/alice/laptop" in ssh_home.read_text()
+    nfs.delete_export.assert_awaited_once()
+
+
+async def test_registering_again_replaces_the_key(db_session, ssh_home):
+    entry = _entry(db_session, ssh_public_key=PC_KEY)
+    new_key = PC_KEY[:-1] + "C"
+    await _service().register_key(db_session, entry, new_key)
+    assert PC_KEY not in ssh_home.read_text() and new_key in ssh_home.read_text()
+
+
+async def test_register_key_refuses_windows_entries(db_session, ssh_home):
+    entry = _entry(db_session, platform="windows")
+    with pytest.raises(ValidationError):
+        await _service().register_key(db_session, entry, PC_KEY)
+
+
+async def test_deleting_an_entry_removes_only_its_key(db_session, ssh_home):
+    other = PC_KEY[:-1] + "C"
+    entry = _entry(db_session, ssh_public_key=PC_KEY)
+    _entry(db_session, name="bob-pc", username="bob", dataset="tank/userbackups/bob/pc",
+           token="tok2", ssh_public_key=other)
+    await _service().delete_entry(db_session, entry.id)
+    assert PC_KEY not in ssh_home.read_text() and other in ssh_home.read_text()
+
+
+async def test_api_register_key(client):
+    with override_manager(get_pc_backup_service) as mock:
+        mock.entry_by_token = MagicMock(return_value=MagicMock())
+        mock.register_key = AsyncMock(return_value=["ssh-ed25519 A", "ecdsa-sha2-nistp256 B"])
+        resp = client.post("/api/pc-backups/register-key", json={"token": "tok", "public_key": PC_KEY})
+    assert resp.text == "ssh-ed25519 A\necdsa-sha2-nistp256 B\n"
+
+
+async def test_partial_backup_is_a_restore_point_with_a_warning(db_session):
+    snapshot = AsyncMock()
+    entry = _entry(db_session)
+    with patch(RUN_ZFS, new_callable=AsyncMock, return_value=("", "", 0)), \
+         patch("nazman.services.pc_backup_service.notification_store") as store:
+        await _service(snapshot=snapshot).record_heartbeat(
+            db_session, entry, status="partial", error="some files could not be copied")
+    snapshot.create_snapshot.assert_awaited_once()
+    assert entry.last_success_at is not None
+    assert store.add.call_args.kwargs["level"] == "warning"
+
+
+def test_overdue_counts_from_the_last_good_backup():
+    now = datetime.utcnow()
+    entry = PcBackupEntry(created_at=now - timedelta(days=30), last_success_at=now - timedelta(days=8),
+                          last_seen_at=now, last_status="error")
+    assert entry.days_overdue(7) == 8
+    assert entry.days_overdue(9) is None
+    assert entry.days_overdue(0) is None
+    entry.last_success_at = None
+    assert entry.days_overdue(7) == 30
+    entry.last_status = "success"  # a row from before last_success_at existed
+    assert entry.days_overdue(7) is None
+
+
+# ── Linux: the script itself, against a stand-in for ssh ─────────────────
+
+
+@pytest.fixture
+def linux_pc(db_session, tmp_path):
+    if not all(shutil.which(tool) for tool in ("rrsync", "rsync", "ssh-keygen", "flock")):
+        pytest.skip("needs rsync, rrsync, ssh-keygen and flock")
+    home, nas, stubs = tmp_path / "home", tmp_path / "nas", tmp_path / "bin"
+    for folder in (home / "Documents", home / "Pictures", nas, stubs):
+        folder.mkdir(parents=True)
+    (home / "Documents" / "a file.txt").write_text("hello")
+    (home / "Pictures" / "p.jpg").write_text("pic")
+    for name, body in {
+        "ssh": f'shift 3; export SSH_ORIGINAL_COMMAND="$*"; exec rrsync -munge -no-lock {nas}',
+        "curl": f'cat >> {tmp_path}/posts; echo >> {tmp_path}/posts; echo "ssh-ed25519 HOST"',
+        "systemctl": "exit 0",
+        "notify-send": "exit 0",
+        "zenity": f'[ "$1" = --list ] && cat {tmp_path}/choice; [ "$1" != --question ]',
+    }.items():
+        (stubs / name).write_text(f"#!/bin/bash\n{body}\n")
+        (stubs / name).chmod(0o755)
+    script = tmp_path / "download.sh"
+    script.write_text(_service().render_script(
+        _entry(db_session), nas_host="nas", server_url="http://nas:8080"))
+    env = {"HOME": str(home), "PATH": f"{stubs}:{os.environ['PATH']}", "DISPLAY": ":0", "LANG": "C.UTF-8"}
+
+    class Pc:
+        def choose(self, *folders):
+            (tmp_path / "choice").write_text("\n".join(folders) + "\n")
+
+        def run(self, *args, path=None):
+            path = path or home / ".local/bin/nazman-backup"
+            return subprocess.run(["bash", str(path), *args], env=env, capture_output=True,
+                                  text=True, timeout=60, stdin=subprocess.DEVNULL)
+
+        def posts(self):
+            return [json.loads(line) for line in (tmp_path / "posts").read_text().splitlines()]
+
+    pc = Pc()
+    pc.home, pc.nas, pc.download = home, nas, script
+    return pc
+
+
+def test_linux_script_sets_up_backs_up_and_changes_folders(linux_pc):
+    linux_pc.choose("~/Documents")
+    result = linux_pc.run(path=linux_pc.download)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (linux_pc.nas / "home/Documents/a file.txt").read_text() == "hello"
+    assert not (linux_pc.nas / "home/Pictures").exists()
+    register, beat = linux_pc.posts()
+    assert pc_ssh.parse_public_key(register["public_key"])
+    assert beat["status"] == "success" and beat["bytes"] == 5
+
+    linux_pc.choose("~/Documents", "~/Pictures")
+    assert linux_pc.run("--choose").returncode == 0
+    assert linux_pc.run().returncode == 0
+    assert (linux_pc.nas / "home/Pictures/p.jpg").exists()
+
+
+def test_linux_script_refresh_lists_and_measures_the_folders_again(linux_pc, tmp_path):
+    linux_pc.choose("~/Documents")
+    linux_pc.run(path=linux_pc.download)
+    (linux_pc.home / "Documents/big").write_bytes(b"x" * 3 * 1024 * 1024)
+    (tmp_path / "bin/zenity").write_text(f"""#!/bin/bash
+[ "$1" = --question ] && exit 1
+[ "$1" = --list ] || exit 0
+printf '%s|' "$@" >> {tmp_path}/lists; echo >> {tmp_path}/lists
+if [ ! -e {tmp_path}/refreshed ]; then
+    touch {tmp_path}/refreshed; rm {linux_pc.home}/Documents/big; rm -r {linux_pc.home}/Pictures
+    echo Refresh; exit 1
+fi
+cat {tmp_path}/choice
+""")
+    assert linux_pc.run("--choose").returncode == 0
+    _, first, second = (tmp_path / "lists").read_text().split("--list|")
+    assert "|TRUE|~/Documents|3." in first and "~/Pictures" in first
+    assert "|TRUE|~/Documents|" in second and "~/Documents|3." not in second
+    assert "~/Pictures" not in second
+
+
+def test_linux_script_marks_mounted_folders_and_leaves_them_unticked(linux_pc, tmp_path):
+    home = linux_pc.home
+    for folder in ("my share", "Documents/deep/disk", "Documents/.hidden"):
+        (home / folder).mkdir(parents=True)
+    (tmp_path / "elsewhere").mkdir()
+    (home / "Linked").symlink_to(tmp_path / "elsewhere")
+    mounts = ["/", f"{home}/my\\x20share", f"{home}/Documents/deep/disk",
+              f"{home}/Documents/.hidden", str(tmp_path / "elsewhere")]
+    (tmp_path / "bin/findmnt").write_text(
+        "#!/bin/bash\ncat <<'EOF'\n" + "\n".join(mounts) + "\nEOF\n")
+    (tmp_path / "bin/findmnt").chmod(0o755)
+    (tmp_path / "bin/zenity").write_text(f"""#!/bin/bash
+[ "$1" = --question ] && exit 1
+[ "$1" = --list ] || exit 0
+printf '%s|' "$@" > {tmp_path}/list
+cat {tmp_path}/choice
+""")
+    linux_pc.choose("~", "~/Documents", "~/my share")
+    linux_pc.run("--choose", path=linux_pc.download)
+    shown = (tmp_path / "list").read_text()
+    for name in ("~/my share", "~/Documents/deep/disk", "~/Linked"):
+        assert f"|FALSE|{name}|[mounted]|" in shown
+    assert "|TRUE|~/Documents|" in shown and "~/Documents|[mounted]" not in shown
+    assert ".hidden" not in shown
+    saved = (home / ".config/nazman-backup/folders").read_text().splitlines()
+    assert saved == ["~", "~/my share"]
+
+
+def test_linux_script_restores_into_an_empty_folder_only(linux_pc, tmp_path):
+    (linux_pc.home / "Documents/link").symlink_to("/etc/hostname")
+    linux_pc.choose("~/Documents")
+    linux_pc.run(path=linux_pc.download)
+    out = tmp_path / "restored"
+    assert linux_pc.run("--restore", str(out)).returncode == 0
+    assert (out / "home/Documents/a file.txt").read_text() == "hello"
+    assert os.readlink(out / "home/Documents/link") == "/etc/hostname"
+    assert linux_pc.run("--restore", str(out)).returncode == 1
+
+
+def test_linux_script_missing_folder_is_a_warning(linux_pc):
+    linux_pc.choose("~/Documents", "~/Pictures")
+    linux_pc.run(path=linux_pc.download)
+    shutil.rmtree(linux_pc.home / "Pictures")
+    assert linux_pc.run().returncode == 0
+    beat = linux_pc.posts()[-1]
+    assert beat["status"] == "partial" and "~/Pictures" in beat["error"]
 
 
 # ── Pages ────────────────────────────────────────────────────────────────
