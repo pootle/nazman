@@ -2757,6 +2757,131 @@ async def test_group_copies_writes_every_dataset_to_several_sets_and_rotates_by_
 
 
 @pytest.mark.asyncio
+async def test_failed_first_copy_does_not_count_as_the_whole_session(
+    db_session, tmp_path, monkeypatch,
+):
+    """One dataset, two copies: after the first fails, the second starts at 50%."""
+    group, sets, disks = _mk_group(db_session, tmp_path, disk_count=2, positions=2)
+    group.copies = 2
+    db_session.commit()
+    monkeypatch.setattr(Path, "is_mount", lambda self: True)
+    fake_zfs, _ = _stream_fakes()
+    views = []
+
+    async def fake_backup(db, rec, run):
+        if rec.id == disks[0].id:
+            run.status = "failed"
+            db.commit()
+            return {"status": "failed", "run": run, "error": "Input/output error"}
+        views.append((await backup_groups.list_sessions(db, group_id=group.id))[0])
+        run.status, run.size_bytes = "success", 10
+        db.commit()
+        return {"status": "success", "run": run}
+
+    with patch("nazman.managers.zfs_backup_manager.run_zfs", side_effect=fake_zfs), \
+         patch("nazman.utils.zfs_query.run_zfs", side_effect=fake_zfs), \
+         patch.object(ZfsBackupManager, "_dataset_exists", new=AsyncMock(return_value=True)), \
+         patch.object(ZfsBackupManager, "mount_backup_disk", new=AsyncMock()), \
+         patch.object(ZfsBackupManager, "backup_dataset", new=AsyncMock(side_effect=fake_backup)):
+        session = await backup_groups.start_session(db_session, group.id, "full")
+        result = await backup_groups.run_session(db_session, session.id)
+
+    assert len(views) == 1
+    assert (views[0]["datasets_failed"], views[0]["datasets_total"]) == (1, 2)
+    assert views[0]["progress_pct"] == 50
+    assert result["status"] == "partial"
+    row = db_session.get(BackupSession, session.id)
+    assert (row.datasets_done, row.datasets_failed, row.datasets_total) == (1, 1, 2)
+
+
+@pytest.mark.asyncio
+async def test_live_counters_carry_over_to_the_next_copy(db_session, tmp_path, monkeypatch):
+    group, sets, disks = _mk_group(
+        db_session, tmp_path, disk_count=2, positions=2, datasets=("tank/a", "tank/b"),
+    )
+    group.copies = 2
+    db_session.commit()
+    monkeypatch.setattr(Path, "is_mount", lambda self: True)
+    fake_zfs, _ = _stream_fakes()
+    seen = []
+
+    async def fake_backup(db, rec, run):
+        row = db.get(BackupSession, run.session_id)
+        seen.append((row.datasets_done, row.bytes_written))
+        run.status, run.size_bytes = "success", 10
+        db.commit()
+        return {"status": "success", "run": run}
+
+    with patch("nazman.managers.zfs_backup_manager.run_zfs", side_effect=fake_zfs), \
+         patch("nazman.utils.zfs_query.run_zfs", side_effect=fake_zfs), \
+         patch.object(ZfsBackupManager, "_dataset_exists", new=AsyncMock(return_value=True)), \
+         patch.object(ZfsBackupManager, "mount_backup_disk", new=AsyncMock()), \
+         patch.object(ZfsBackupManager, "backup_dataset", new=AsyncMock(side_effect=fake_backup)):
+        session = await backup_groups.start_session(db_session, group.id, "full")
+        await backup_groups.run_session(db_session, session.id)
+
+    assert seen == [(0, 0), (1, 10), (2, 20), (3, 30)]
+
+
+def _sized_incremental(db_session, group, sets, disks):
+    """A pending incremental whose set last stored a tiny 100-byte one."""
+    common = dict(
+        group_id=group.id, backup_set_id=sets[0].id, dataset_name="tank/media",
+        backup_disk_id=disks[0].id, backup_type="incremental",
+    )
+    db_session.add(BackupRun(
+        **common, status="success", size_bytes=100, changed_bytes=100, estimated_bytes=100,
+    ))
+    run = BackupRun(**common, status="running", phase="pending")
+    db_session.add(run)
+    db_session.commit()
+    return run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run,free,status,needed", [
+    (("incremental\told\ttank/media@new\t9000\nsize\t10000\n", "", 0), 5000, "needs_space", 10200),
+    (("incremental\told\ttank/media@new\t9000\nsize\t10000\n", "", 0), 20000, "success", 10200),
+    (("", "cannot send", 1), 5000, "success", 100),
+])
+async def test_incremental_is_sized_by_zfs_not_by_the_last_one(
+    db_session, tmp_path, monkeypatch, dry_run, free, status, needed,
+):
+    group, sets, disks = _mk_group(db_session, tmp_path, disk_count=1)
+    run = _sized_incremental(db_session, group, sets, disks)
+    monkeypatch.setattr(Path, "is_mount", lambda self: True)
+    dry_runs, expected = [], []
+
+    async def fake_run_zfs(*args, **kwargs):
+        if args[0] == "send":
+            dry_runs.append(args)
+            return dry_run
+        return ("", "", 0)
+
+    async def fake_pipeline(stages, stdout_path=None, **kwargs):
+        expected.append(await backup_groups._expected_bytes(db_session, run))
+        return _fake_write(stages, stdout_path)
+
+    with patch("nazman.managers.zfs_backup_manager.run_zfs", side_effect=fake_run_zfs), \
+         patch("nazman.managers.zfs_backup_manager.run_pipeline", side_effect=fake_pipeline), \
+         patch("nazman.managers.zfs_backup_manager.run_command", new=AsyncMock()), \
+         patch.object(ZfsBackupManager, "mount_backup_disk", new=AsyncMock()), \
+         patch.object(ZfsBackupManager, "free_bytes", new=lambda self, rec: free), \
+         patch.object(ZfsBackupManager, "_record_manifest", new=AsyncMock()), \
+         patch.object(ZfsBackupManager, "set_anchor", new=AsyncMock(return_value="tank/media@backup-old")):
+        result = await backup_groups.zfs_backup.backup_dataset(db_session, disks[0], run)
+
+    assert dry_runs == [
+        ("send", "-nP", "-c", "-R", "-i", "tank/media@backup-old", run.snapshot),
+    ]
+    assert result["status"] == status
+    assert run.estimated_bytes == needed
+    if status == "success":
+        assert expected == [10000 if dry_run[2] == 0 else 100]
+    assert backup_groups.zfs_backup.stream_size(run.id) is None
+
+
+@pytest.mark.asyncio
 async def test_group_copies_are_capped_at_set_count(db_session, tmp_path, monkeypatch):
     group, sets, disks = _mk_group(db_session, tmp_path, disk_count=2, positions=2)
     group.copies = 5

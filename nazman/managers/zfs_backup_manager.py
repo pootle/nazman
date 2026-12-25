@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 # Marker prefix for backup anchor snapshots so they are distinct from the
 # scheduler's auto-* snapshots and never touched by generic snapshot retention.
 BACKUP_SNAP_PREFIX = "backup-"
+# Room left beyond ZFS's own size for an incremental (manifest, config bundle).
+INCREMENTAL_MARGIN = 1.02
 
 # How long a failed in-memory declaration stays visible in the disk list.
 PENDING_FAILED_TTL = 600
@@ -87,6 +89,7 @@ class ZfsBackupManager:
         self.backup = backup
         self._pending_declares: Dict[int, Dict[str, Any]] = {}
         self._declare_tasks: set = set()
+        self._stream_sizes: Dict[int, int] = {}  # run id -> dry-run size, while sending
 
     # ── Backup disk declaration / formatting ─────────────────────────────
     async def get_mount_base(self) -> Path:
@@ -1085,6 +1088,35 @@ class ZfsBackupManager:
         """Confirm a dataset currently exists in ZFS by its full name."""
         return await zfs_query.dataset_exists(dataset_name)
 
+    async def estimate_stream_size(
+        self, snapshot: str, base_snapshot: Optional[str] = None,
+    ) -> Optional[int]:
+        """ZFS's own size for the stream about to be sent (a dry-run send).
+
+        None when ZFS gives no usable figure, so callers can fall back to an
+        estimate from history.
+        """
+        incremental = ["-i", base_snapshot] if base_snapshot else []
+        try:
+            stdout, _stderr, rc = await run_zfs(
+                "send", "-nP", "-c", "-R", *incremental, snapshot,
+                timeout=300, check=False, op="read",
+            )
+        except Exception as e:
+            logger.warning("could not size the stream for %s: %s", snapshot, e)
+            return None
+        if rc != 0:
+            return None
+        for line in reversed(stdout.splitlines()):
+            key, _, value = line.partition("\t")
+            if key == "size" and value.strip().isdigit():
+                return int(value) or None
+        return None
+
+    def stream_size(self, run_id: int) -> Optional[int]:
+        """The dry-run size of a run that is being sent now, if known."""
+        return self._stream_sizes.get(run_id)
+
     async def estimate_incremental_size(
         self, db: Session, dataset_name: str, backup_set_id: Optional[int] = None,
     ) -> int:
@@ -1239,9 +1271,17 @@ class ZfsBackupManager:
                 send_cmd = ["zfs", "send", "-c", "-R", "-i", base_snapshot, snap]
             stream_file = str(dest_dir / file_name)
 
+            stream_size = await self.estimate_stream_size(snap, base_snapshot)
+            if stream_size:
+                self._stream_sizes[run.id] = stream_size
             if backup_type == "full":
-                needed = await self.estimate_needed(run.dataset_name)
                 run.changed_bytes = 0
+                if stream_size:
+                    needed = int(stream_size * self.settings.backup_full_margin)
+                else:
+                    needed = await self.estimate_needed(run.dataset_name)
+            elif stream_size:
+                needed = int(stream_size * INCREMENTAL_MARGIN)
             else:
                 needed = await self.estimate_incremental_size(
                     db, run.dataset_name, run.backup_set_id,
@@ -1323,6 +1363,7 @@ class ZfsBackupManager:
             logger.error("backup run %s failed: %s", run.id, run.error, exc_info=True)
             return {"status": "failed", "run": run, "error": run.error}
         finally:
+            self._stream_sizes.pop(run.id, None)
             if not needs_space:
                 await self._restore_idle_state(rec)
 

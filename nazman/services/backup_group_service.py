@@ -710,14 +710,19 @@ class BackupGroupService:
     async def _expected_bytes(self, db: Session, run: BackupRun) -> Optional[int]:
         """Compressed-size comparator for a running run's progress bar.
 
-        Prefer the last successful stream of the same dataset and type (its
-        on-disk stream size matches ``size_bytes``).  With no history of
+        Prefer the size ZFS reported for this very stream.  Without it, use the
+        last successful stream of the same dataset and type (its on-disk
+        stream size matches ``size_bytes``).  With no history of
         that type, scale the capacity estimate by this dataset's observed
         compression ratio.  For a dataset that has never backed up, fall back to
         its live ZFS ``used`` bytes (what a full send mines from).  Returns None
         only when no denominator can be established, which the UI shows as
         bytes-without-a-percentage instead of a wrong one.
         """
+        if self.zfs_backup is not None:
+            stream_size = self.zfs_backup.stream_size(run.id)
+            if stream_size:
+                return stream_size
         prior = (
             db.query(BackupRun)
             .filter(
@@ -958,6 +963,9 @@ class BackupGroupService:
         copies = max(1, min(group.copies or 1, len(sets)))
         targets = self._target_sets(group, sets, bset) if copies > 1 else None
         allow_prompt = copies == 1
+        # Every copy of a dataset is its own write, with its own outcome.
+        session.datasets_total = len(datasets) * copies
+        db.commit()
 
         notes: List[str] = []
         if targets:
@@ -1171,6 +1179,16 @@ class BackupGroupService:
         last_rec = rec
         done = skipped = failed = 0
         total_bytes = 0
+        # The session row counts across sets; the counters here are this set's.
+        prior = (
+            session.datasets_done or 0, session.datasets_skipped or 0,
+            session.datasets_failed or 0, session.bytes_written or 0,
+        )
+
+        def publish() -> None:
+            counts = (done, skipped, failed, total_bytes)
+            self._update_progress(db, session, *(p + c for p, c in zip(prior, counts)))
+
         for dataset in datasets:
             if self.zfs_backup is not None and not await self.zfs_backup._dataset_exists(dataset):
                 failed += 1
@@ -1178,7 +1196,7 @@ class BackupGroupService:
                     db, session, dataset, "full", rec, status="failed",
                     error="Dataset not found in ZFS",
                 )
-                self._update_progress(db, session, done, skipped, failed, total_bytes)
+                publish()
                 continue
 
             session.phase = "sending"
@@ -1276,7 +1294,7 @@ class BackupGroupService:
                 skipped += 1
             else:
                 failed += 1
-            self._update_progress(db, session, done, skipped, failed, total_bytes)
+            publish()
 
         return self._set_outcome(
             written=True, done=done, skipped=skipped, failed=failed,

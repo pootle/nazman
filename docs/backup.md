@@ -205,13 +205,18 @@ The dataset count and the **Written** figure are exact: they update every five
 seconds, a step for each dataset finished. The percentage inside the current
 dataset is an **estimate**, not a byte-accurate figure:
 
-- NAZMan compares the bytes written so far against the size of the last
-  successful stream of that dataset, so a compressible dataset that changes a
-  lot between runs can sit at a percentage and race ahead, or arrive late.
+- NAZMan asks ZFS how big the stream will be before sending it, and compares
+  the bytes written so far against that. If ZFS gives no figure, it uses the
+  size of the last successful stream of that dataset, which can be well off
+  when much more (or less) has changed this time.
 - The estimate is capped at 99% until the stream finishes, so the final
   checksum step never shows 100%.
-- The very first backup of a dataset has nothing to compare against: it shows
-  the bytes written and "estimating…" rather than a made-up percentage.
+- With no size to compare against, it shows the bytes written and
+  "estimating…" rather than a made-up percentage.
+
+With **Copies** above 1, each copy of a dataset counts separately: one dataset
+written to two sets shows as 2 datasets, so a failed first copy with the second
+still running reads 0/2 with 1 failed.
 
 ## 5. Capacity and rotation
 
